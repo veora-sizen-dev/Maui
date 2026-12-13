@@ -557,6 +557,7 @@ namespace Microsoft.Maui.DeviceTests
 						list.LayoutUpdated -= ScrollToMissingItem;
 						requestedMissingItem = true;
 						carouselView.ScrollTo(new object(), position: ScrollToPosition.Start, animate: false);
+						Assert.True(GetPrivateField<bool>(handler, "_initialVerticalLoopScrollPending"));
 					}
 				};
 			}
@@ -805,11 +806,21 @@ namespace Microsoft.Maui.DeviceTests
 			});
 		}
 
-		[Fact]
-		public async Task LoopedVerticalCarouselHonorsScrollToDuringStartup()
+		[Theory]
+		[InlineData(false)]
+		[InlineData(true)]
+		public async Task LoopedVerticalCarouselHonorsScrollToDuringStartup(bool scrollToEqualItem)
 		{
 			SetupBuilder();
 			var items = CreateItems();
+			string equalItem = null;
+			if (scrollToEqualItem)
+			{
+				const string target = "Target item";
+				items[3] = target;
+				equalItem = new string(target.ToCharArray());
+				Assert.NotSame(target, equalItem);
+			}
 			var carouselView = CreateCarouselView(items, SnapPointsType.MandatorySingle, loop: true, ItemsLayoutOrientation.Vertical);
 			bool redirected = false;
 			carouselView.Scrolled += (_, args) =>
@@ -820,7 +831,10 @@ namespace Microsoft.Maui.DeviceTests
 					return;
 
 				redirected = true;
-				carouselView.ScrollTo(3, position: ScrollToPosition.Start, animate: false);
+				if (scrollToEqualItem)
+					carouselView.ScrollTo(equalItem, position: ScrollToPosition.Start, animate: false);
+				else
+					carouselView.ScrollTo(3, position: ScrollToPosition.Start, animate: false);
 			};
 
 			await CreateHandlerAndAddToWindow<CarouselViewHandler>(carouselView, async handler =>
