@@ -17,6 +17,7 @@ namespace Microsoft.Maui.Graphics.Platform
 		private Matrix _baseMatrix;
 		private float _baseScaleX = 1;
 		private float _baseScaleY = 1;
+		private bool _baseUsesDefaultTextSize = true;
 
 		// Scratch objects reused by the drawing calls instead of creating a Java object for each call.
 		private global::Android.Graphics.RectF _scratchDestRect;
@@ -840,7 +841,7 @@ namespace Microsoft.Maui.Graphics.Platform
 			canvas.Matrix = matrix;
 
 			// The native matrix applies the new scale; paint sizes should only keep the base scale.
-			CurrentState.SetAbsoluteScale(_baseScaleX, _baseScaleY);
+			CurrentState.SetAbsoluteScale(_baseScaleX, _baseScaleY, _baseUsesDefaultTextSize);
 		}
 
 		internal override void PlatformCaptureBaseTransform()
@@ -854,6 +855,7 @@ namespace Microsoft.Maui.Graphics.Platform
 
 			_baseScaleX = CurrentState.ScaleX;
 			_baseScaleY = CurrentState.ScaleY;
+			_baseUsesDefaultTextSize = CurrentState.UsesDefaultTextSize;
 		}
 
 		public override void SaveState()
