@@ -670,7 +670,7 @@ namespace Microsoft.Maui.DeviceTests
 						&& !GetPrivateField<bool>(handler, "_initialVerticalLoopScrollPending");
 				}));
 				Assert.Equal(animate, positionChangedDuringInitialization);
-				Assert.Equal(animate ? 1 : 2, scrollRequests);
+				Assert.Equal(2, scrollRequests);
 				Assert.Equal(1, selectionNotifications);
 				Assert.Equal(1, carouselView.PositionAtInitialScroll);
 				if (animate)
@@ -1039,13 +1039,16 @@ namespace Microsoft.Maui.DeviceTests
 			});
 		}
 
-		[Fact]
-		public async Task HandlerChangedObserverCanRedirectNonAnimatedVerticalLoopStartup()
+		[Theory]
+		[InlineData(false)]
+		[InlineData(true)]
+		public async Task HandlerChangedObserverCanRedirectVerticalLoopStartup(bool animate)
 		{
 			SetupBuilder();
 			var items = CreateItems();
 			var carouselView = CreateCarouselView(items, SnapPointsType.MandatorySingle, loop: true, ItemsLayoutOrientation.Vertical);
-			carouselView.IsScrollAnimated = false;
+			if (!animate)
+				carouselView.IsScrollAnimated = false;
 			carouselView.CurrentItem = items[1];
 			var requests = new List<int>();
 			var allRequests = new List<int>();
@@ -1060,7 +1063,10 @@ namespace Microsoft.Maui.DeviceTests
 			{
 				requests.Add(args.Index);
 				if (args.Index == 1)
+				{
+					Assert.Equal(animate, args.IsAnimated);
 					carouselView.ScrollTo(2, position: ScrollToPosition.Center, animate: false);
+				}
 			}
 
 			await CreateHandlerAndAddToWindow<CarouselViewHandler>(carouselView, async handler =>
@@ -1352,7 +1358,7 @@ namespace Microsoft.Maui.DeviceTests
 				var physicalPosition = await WaitForCenteredPositionAsync(handler, scrollViewer, 2, items[2]);
 				Assert.True(await Wait(() => !GetPrivateField<bool>(handler, "_initialVerticalLoopScrollPending")));
 				Assert.True(physicalPosition >= items.Length);
-				Assert.Equal(expectedNotifications, notifications);
+				Assert.Equal([.. expectedNotifications, "request 2 at 2"], notifications);
 			});
 		}
 
