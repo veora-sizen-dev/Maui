@@ -67,7 +67,17 @@ namespace Microsoft.Maui.Graphics.Platform
 		public CanvasDrawingSession Session
 		{
 			get => _session;
-			set => _session = value;
+			set
+			{
+				_session = value;
+				if (value is not null)
+				{
+					var matrix = value.Transform;
+					CurrentState.SetMatrix(matrix, matrix.GetLengthScale());
+					CurrentState.Transform = matrix;
+					CaptureBaseTransform();
+				}
+			}
 		}
 
 		public global::Windows.Foundation.Size CanvasSize
