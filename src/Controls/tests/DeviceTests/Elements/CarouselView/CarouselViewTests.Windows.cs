@@ -727,9 +727,13 @@ namespace Microsoft.Maui.DeviceTests
 		}
 
 		[Theory]
-		[InlineData(false)]
-		[InlineData(true)]
-		public async Task NonAnimatedCenteredVerticalLoopPublishesStartupPositionAfterNativeViewChanged(bool disableLoop)
+		[InlineData(false, null)]
+		[InlineData(true, null)]
+		[InlineData(false, ScrollToMode.Position)]
+		[InlineData(false, ScrollToMode.Element)]
+		public async Task NonAnimatedCenteredVerticalLoopPublishesStartupPositionAfterNativeViewChanged(
+			bool disableLoop,
+			ScrollToMode? invalidRequest)
 		{
 			SetupBuilder();
 			var items = CreateItems();
@@ -762,6 +766,10 @@ namespace Microsoft.Maui.DeviceTests
 						notifications.Add($"native {carouselView.Position}");
 						if (disableLoop)
 							carouselView.Loop = false;
+						else if (invalidRequest == ScrollToMode.Position)
+							carouselView.ScrollTo(items.Length, position: ScrollToPosition.Start, animate: false);
+						else if (invalidRequest == ScrollToMode.Element)
+							carouselView.ScrollTo(new object(), position: ScrollToPosition.Start, animate: false);
 					}
 				}
 			};
@@ -778,6 +786,7 @@ namespace Microsoft.Maui.DeviceTests
 
 				var position = await WaitForCenteredPositionAsync(handler, scrollViewer, 1, items[1]);
 				Assert.True(position >= items.Length);
+				Assert.False(GetPrivateField<bool>(handler, "_initialVerticalLoopScrollPending"));
 				Assert.InRange(GetItemContainer(handler, position).ActualHeight, scrollViewer.ViewportHeight - 1, scrollViewer.ViewportHeight + 1);
 				Assert.Equal(["native 0", "position 1"], notifications);
 			});
