@@ -1,4 +1,7 @@
 using System.Globalization;
+#if IOS && !MACCATALYST
+using iOS = Microsoft.Maui.Controls.PlatformConfiguration.iOSSpecific;
+#endif
 
 namespace Maui.Controls.Sample;
 
@@ -21,6 +24,13 @@ public partial class DatePickerMainControlPage : ContentPage
 		InitializeComponent();
 		_viewModel = viewModel;
 		BindingContext = _viewModel;
+
+#if IOS && !MACCATALYST
+		iOS.DatePicker.SetUpdateMode(DatePickerControl, iOS.UpdateMode.WhenFinished);
+		var dismissPicker = new TapGestureRecognizer();
+		dismissPicker.Tapped += (_, _) => DatePickerControl.IsOpen = false;
+		DateSelectedHeading.GestureRecognizers.Add(dismissPicker);
+#endif
 
 		// Display initial culture formatting information
 		DisplayCultureSpecificDate(_viewModel.Date, _viewModel.Culture);

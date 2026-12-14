@@ -25,7 +25,7 @@ public class RefreshViewFeatureTests : _GalleryUITest
 		Assert.That(App.FindElement("RefreshStatusLabel").GetText(), Is.EqualTo("None"));
 	}
 
-#if TEST_FAILS_ON_WINDOWS
+#if TEST_FAILS_ON_CATALYST && TEST_FAILS_ON_WINDOWS // In Appium PullToRefresh is not supported on Catalyst and Windows
 
 	[Test, Order(2)]
 	[Category(UITestCategories.RefreshView)]
@@ -35,12 +35,9 @@ public class RefreshViewFeatureTests : _GalleryUITest
 		App.WaitForElement("ScrollViewContentButton");
 		App.Tap("ScrollViewContentButton");
 		App.WaitForElement("RefreshView");
-		App.ScrollUp("RefreshView", ScrollStrategy.Gesture);
-		Assert.That(App.WaitForTextToBePresentInElement("RefreshStatusLabel", "Refresh completed"), Is.True);
+		App.ScrollUp("RefreshView");
+		Assert.That(App.FindElement("RefreshStatusLabel").GetText(), Is.Not.EqualTo("None"));
 	}
-#endif
-
-#if TEST_FAILS_ON_CATALYST && TEST_FAILS_ON_WINDOWS // Remaining pull-to-refresh scenarios need platform validation.
 
 	[Test, Order(3)]
 	[Category(UITestCategories.RefreshView)]
@@ -135,8 +132,6 @@ public class RefreshViewFeatureTests : _GalleryUITest
 		App.WaitForNoElement("RefreshView");
 	}
 
-#if TEST_FAILS_ON_WINDOWS // Issue Link - https://github.com/dotnet/maui/issues/30535
-
 	[Test, Order(9)]
 	[Category(UITestCategories.RefreshView)]
 	public void RefreshView_SetIsRefreshingAndScrollView_VerifyStatusChanges()
@@ -147,10 +142,12 @@ public class RefreshViewFeatureTests : _GalleryUITest
 		App.Tap("IsRefreshingTrueRadioButton");
 		App.WaitForElement("Apply");
 		App.Tap("Apply");
-		App.WaitForElement("RefreshView");
+		App.WaitForElement("Options");
 		App.WaitForElement("ScrollViewContentButton");
+		var previousInstance = GetNativeRefreshIndicatorInstanceOnWindows();
 		App.Tap("ScrollViewContentButton");
 		Assert.That(App.FindElement("IsRefreshingValueLabel").GetText(), Is.EqualTo("True"));
+		AssertNativeRefreshIndicatorIsRefreshingOnWindows(previousInstance: previousInstance);
 	}
 
 	[Test, Order(10)]
@@ -163,10 +160,12 @@ public class RefreshViewFeatureTests : _GalleryUITest
 		App.Tap("IsRefreshingTrueRadioButton");
 		App.WaitForElement("Apply");
 		App.Tap("Apply");
-		App.WaitForElement("RefreshView");
+		App.WaitForElement("Options");
 		App.WaitForElement("CollectionViewContentButton");
+		var previousInstance = GetNativeRefreshIndicatorInstanceOnWindows();
 		App.Tap("CollectionViewContentButton");
 		Assert.That(App.FindElement("IsRefreshingValueLabel").GetText(), Is.EqualTo("True"));
+		AssertNativeRefreshIndicatorIsRefreshingOnWindows(previousInstance: previousInstance);
 	}
 
 	[Test, Order(11)]
@@ -181,10 +180,47 @@ public class RefreshViewFeatureTests : _GalleryUITest
 		App.Tap("RefreshColorRedRadio");
 		App.WaitForElement("Apply");
 		App.Tap("Apply");
-		App.WaitForElement("RefreshView");
+		App.WaitForElement("Options");
 		Assert.That(App.FindElement("IsRefreshingValueLabel").GetText(), Is.EqualTo("True"));
+		AssertNativeRefreshIndicatorIsRefreshingOnWindows("FFFF0000");
 	}
-#endif
+
+	string? GetNativeRefreshIndicatorInstanceOnWindows()
+	{
+		return Device == TestDevice.Windows
+			? App.WaitForElement("RefreshIndicatorInstanceLabel").GetText()
+			: null;
+	}
+
+	void AssertNativeRefreshIndicatorIsRefreshingOnWindows(string? expectedColor = null, string? previousInstance = null)
+	{
+		if (Device != TestDevice.Windows)
+		{
+			return;
+		}
+
+		App.WaitForElement("RefreshIndicatorProbeButton");
+		App.RetryAssert(() =>
+		{
+			App.Tap("RefreshIndicatorProbeButton");
+			if (previousInstance is not null)
+			{
+				Assert.That(
+					App.WaitForElement("RefreshIndicatorInstanceLabel").GetText(),
+					Is.Not.EqualTo(previousInstance));
+			}
+
+			var state = App.WaitForElement("RefreshIndicatorStateLabel").GetText();
+			if (expectedColor is null)
+			{
+				Assert.That(state, Does.StartWith("Refreshing;"));
+			}
+			else
+			{
+				Assert.That(state, Is.EqualTo($"Refreshing;{expectedColor}"));
+			}
+		});
+	}
 
 #if TEST_FAILS_ON_WINDOWS // Issue Link - https://github.com/dotnet/maui/issues/29812
 

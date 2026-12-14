@@ -10,11 +10,23 @@ namespace Microsoft.Maui.TestCases.Tests;
 public class ButtonFeatureTests : _GalleryUITest
 {
 	public const string ButtonFeatureMatrix = "Button Feature Matrix";
+	bool _resetAfterCharacterSpacing;
 
 	public override string GalleryPageName => ButtonFeatureMatrix;
 
 	public ButtonFeatureTests(TestDevice testDevice) : base(testDevice)
 	{
+	}
+
+	public override void TestTearDown()
+	{
+		bool resetAfterCharacterSpacing = _resetAfterCharacterSpacing;
+		_resetAfterCharacterSpacing = false;
+		base.TestTearDown();
+
+		// Resetting the view model doesn't remove the native attributed title on Apple platforms.
+		if (resetAfterCharacterSpacing)
+			FixtureSetup();
 	}
 
 	[Test, Order(1)]
@@ -35,10 +47,10 @@ public class ButtonFeatureTests : _GalleryUITest
 		Assert.That(App.FindElement("ButtonControl").GetText(), Is.EqualTo("Command Executed with Parameter"));
 	}
 
-#if TEST_FAILS_ON_IOS && TEST_FAILS_ON_CATALYST //CharacterSpacingEntry property not working on iOS and Catalyst, Issue: https://github.com/dotnet/maui/issues/21488
 	[Test, Order(2)]
 	public void VerifyButton_CharacterSpacingAndText()
 	{
+		_resetAfterCharacterSpacing = Device is TestDevice.iOS or TestDevice.Mac;
 		App.WaitForElement("Options");
 		App.Tap("Options");
 		App.WaitForElement("CharacterSpacingEntry");
@@ -54,7 +66,6 @@ public class ButtonFeatureTests : _GalleryUITest
 		App.Tap("ClickedEventLabel");
 		VerifyScreenshot(tolerance: 0.5, retryTimeout: TimeSpan.FromSeconds(2));
 	}
-#endif
 
 	[Test, Order(3)]
 	public void VerifyButton_BorderWidthAndLineBreakMode()

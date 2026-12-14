@@ -1,4 +1,4 @@
-﻿#if TEST_FAILS_ON_CATALYST && TEST_FAILS_ON_IOS // Secondary ToolBar still not supported for Shell page of iOS and Catalyst Issue Link: https://github.com/dotnet/maui/issues/30674
+﻿#if TEST_FAILS_ON_CATALYST // Secondary ToolBar still not supported for Shell page of Catalyst Issue Link: https://github.com/dotnet/maui/issues/30674
 using NUnit.Framework;
 using UITest.Appium;
 using UITest.Core;
@@ -18,12 +18,11 @@ public class Issue6127 : _IssuesUITest
 	[Category(UITestCategories.ToolbarItem)]
 	public void Issue6127Test()
 	{
-		//AutomationId for ToolBarIcon is not works in android
-#if ANDROID
-		App.WaitForElement(AppiumQuery.ByXPath("//android.widget.Button[@content-desc='PrimaryToolbarIcon']"));
-#else
-		App.WaitForElement("PrimaryToolbarIcon");
-#endif
+		if (Device == TestDevice.Android)
+			App.WaitForElement(AppiumQuery.ByXPath("//android.widget.Button[@content-desc='PrimaryToolbarIcon']"));
+		else
+			App.WaitForElement(Device == TestDevice.iOS ? "Primary" : "PrimaryToolbarIcon");
+		App.WaitForMoreButton();
 		App.TapMoreButton();
 		App.WaitForElement("Coffee");
 	}

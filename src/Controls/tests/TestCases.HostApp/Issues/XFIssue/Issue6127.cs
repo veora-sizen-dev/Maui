@@ -23,7 +23,13 @@ public class Issue6127 : TestShell
 				}
 			};
 
-			page.ToolbarItems.Add(new ToolbarItem { IconImageSource = "coffee.png", Order = ToolbarItemOrder.Primary, Priority = 0, AutomationId = PrimaryToolbarIcon });
+			var primary = new ToolbarItem { IconImageSource = "coffee.png", Order = ToolbarItemOrder.Primary, Priority = 0, AutomationId = PrimaryToolbarIcon };
+			if (OperatingSystem.IsIOS())
+			{
+				primary.IconImageSource = null;
+				primary.Text = "Primary";
+			}
+			page.ToolbarItems.Add(primary);
 			page.ToolbarItems.Add(new ToolbarItem { Text = "Coffee", IconImageSource = "coffee.png", Order = ToolbarItemOrder.Secondary, Priority = 0, AutomationId = SecondaryToolbarIcon });
 
 			return page;

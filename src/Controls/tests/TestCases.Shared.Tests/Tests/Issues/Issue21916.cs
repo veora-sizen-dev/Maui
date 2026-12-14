@@ -1,4 +1,4 @@
-#if TEST_FAILS_ON_ANDROID //more information: https://github.com/dotnet/maui/issues/26050
+using System;
 using NUnit.Framework;
 using UITest.Appium;
 using UITest.Core;
@@ -17,12 +17,12 @@ namespace Microsoft.Maui.TestCases.Tests.Issues
 		[ShardedTestCategory(UITestCategories.Shell, shard: 1)]
 		public void Shell_Issue21916()
 		{
-			App.WaitForElement("Button");
-			App.Click("Button");
-			App.WaitForElement("Button");
-			App.Click("Button");
-			VerifyScreenshot();
+			App.WaitForElement("NavigateToNewPage").Click();
+			App.WaitForElementTillPageNavigationSettled("NavigateToMainPage").Click();
+			App.WaitForElementTillPageNavigationSettled("NavigateToNewPage");
+			// The Android renderer and handler produce different lifecycle output after returning.
+			VerifyScreenshot(this.IsAndroidShellRenderer() ? $"{nameof(Shell_Issue21916)}_ShellRenderer" : null,
+				retryTimeout: TimeSpan.FromSeconds(2));
 		}
 	}
 }
-#endif
