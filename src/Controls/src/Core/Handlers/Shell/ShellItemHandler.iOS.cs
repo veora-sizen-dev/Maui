@@ -28,6 +28,7 @@ namespace Microsoft.Maui.Controls.Handlers
         internal UITabBarController _tabBarController = null!;
         internal IShellTabBarAppearanceTracker? _appearanceTracker;
         bool _nativeSelectionInProgress;
+        bool _hasUsedAdaptiveTabs;
         readonly Dictionary<UIViewController, IShellSectionRenderer> _sectionRenderers = new Dictionary<UIViewController, IShellSectionRenderer>();
         readonly Dictionary<UITableViewCell, UIColor?> _defaultMoreTextLabelTextColors = new();
         ShellSection? _currentSection;
@@ -46,6 +47,7 @@ namespace Microsoft.Maui.Controls.Handlers
                 [nameof(ShellItem.CurrentItem)] = MapCurrentItem,
                 [nameof(Element.AutomationId)] = MapAutomationId,
                 [Shell.TabBarIsVisibleProperty.PropertyName] = MapTabBarIsVisible,
+                [Shell.TabBarDisplayModeProperty.PropertyName] = MapTabBarDisplayMode,
                 [PlatformConfiguration.iOSSpecific.Page.PrefersHomeIndicatorAutoHiddenProperty.PropertyName] = MapPrefersHomeIndicatorAutoHidden,
                 [PlatformConfiguration.iOSSpecific.Page.PrefersStatusBarHiddenProperty.PropertyName] = MapPrefersStatusBarHidden,
                 [PlatformConfiguration.iOSSpecific.Page.PreferredStatusBarUpdateAnimationProperty.PropertyName] = MapPreferredStatusBarUpdateAnimation,
@@ -164,6 +166,7 @@ namespace Microsoft.Maui.Controls.Handlers
             _sectionRenderers.Clear();
             _defaultMoreTextLabelTextColors.Clear();
             CurrentRenderer = null;
+            _hasUsedAdaptiveTabs = false;
             _currentSection = null;
             _displayedPage = null;
             _moreNavigationDelegate?.Detach();
@@ -310,6 +313,7 @@ namespace Microsoft.Maui.Controls.Handlers
 
         void ITabBarManagerDelegate.OnViewDidLayoutSubviews()
         {
+            ReconcileMoreNavigationStack();
             _appearanceTracker?.UpdateLayout(_tabBarController);
             UpdateNavBarHidden();
             UpdateTabBarAutomationIds();
@@ -666,6 +670,7 @@ namespace Microsoft.Maui.Controls.Handlers
                 }
             }
 
+            ReconcileMoreNavigationStack();
             UpdateTabBarHidden();
         }
 
@@ -739,6 +744,12 @@ namespace Microsoft.Maui.Controls.Handlers
 
             var shellItemController = (IShellItemController)shellItem;
 
+            if (_tabManager?.DisplayMode.UsingAdaptiveTabs == true)
+            {
+                _tabManager.DisplayMode.UpdateVisibility(_tabBarController, shellItemController.ShowTabs);
+                return;
+            }
+
             if (OperatingSystem.IsMacCatalystVersionAtLeast(18) || OperatingSystem.IsIOSVersionAtLeast(18))
             {
 #if MACCATALYST
@@ -750,12 +761,11 @@ namespace Microsoft.Maui.Controls.Handlers
                 }
 #endif
 
-                if (_tabBarController.TabBarHidden == !shellItemController.ShowTabs)
-                {
-                    return;
-                }
+                if (_tabBarController.TabBarHidden != !shellItemController.ShowTabs)
+                    _tabBarController.TabBarHidden = !shellItemController.ShowTabs;
 
-                _tabBarController.TabBarHidden = !shellItemController.ShowTabs;
+                if (shellItemController.ShowTabs)
+                    _tabManager?.DisplayMode.RestoreDefaultSidebarVisibility(_tabBarController);
             }
             else
             {
@@ -1067,6 +1077,9 @@ namespace Microsoft.Maui.Controls.Handlers
                 return;
             }
 
+            if (previousTraitCollection?.HorizontalSizeClass != _tabBarController.TraitCollection.HorizontalSizeClass)
+                ReconcileMoreNavigationStack();
+
             if (previousTraitCollection?.VerticalSizeClass == _tabBarController.TraitCollection.VerticalSizeClass)
             {
                 return;
@@ -1117,6 +1130,38 @@ namespace Microsoft.Maui.Controls.Handlers
         public static void MapTabBarIsVisible(ShellItemHandler handler, ShellItem shellItem)
         {
             handler.UpdateTabBarHidden();
+        }
+
+        internal static void MapTabBarDisplayMode(ShellItemHandler handler, ShellItem shellItem)
+        {
+            if (handler._tabManager is null || ((IElementHandler)handler).VirtualView is null)
+                return;
+
+            var displayMode = handler._tabManager.DisplayMode;
+            bool wasUsingAdaptiveTabs = displayMode.UsingAdaptiveTabs;
+            handler._tabBarController.UpdateTabBarDisplayMode(Shell.GetEffectiveTabBarDisplayMode(shellItem), displayMode);
+            if (!wasUsingAdaptiveTabs && !displayMode.UsingAdaptiveTabs)
+                return;
+
+            handler._hasUsedAdaptiveTabs |= displayMode.UsingAdaptiveTabs;
+            handler.ReconcileMoreNavigationStack();
+            handler.UpdateValue(Shell.TabBarIsVisibleProperty.PropertyName);
+        }
+
+        void ReconcileMoreNavigationStack()
+        {
+            if (!_hasUsedAdaptiveTabs ||
+                ((IElementHandler)this).VirtualView is not ShellItem { CurrentItem: { } current } item ||
+                RendererForShellContent(current) is not ShellSectionHandler.ShellSectionHandlerAdapter renderer)
+                return;
+
+            bool useMore = renderer.Handler.IsMoreTabIndex && _tabBarController.UsesLegacyMoreNavigation(item);
+            if (renderer.Handler.ReconcileMoreNavigationStack(_tabBarController, useMore))
+            {
+                var destination = useMore ? _tabBarController.MoreNavigationController : renderer.ViewController;
+                if (_tabBarController.SelectedViewController != destination)
+                    SetSelectedViewController(destination);
+            }
         }
 
         public static void MapPrefersHomeIndicatorAutoHidden(ShellItemHandler handler, ShellItem item)

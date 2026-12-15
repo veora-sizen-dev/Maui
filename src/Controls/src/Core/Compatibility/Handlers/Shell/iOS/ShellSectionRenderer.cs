@@ -25,7 +25,20 @@ namespace Microsoft.Maui.Controls.Platform.Compatibility
 
 		#region IShellContentRenderer
 
-		public bool IsInMoreTab { get; set; }
+		bool _isInMoreTab;
+		bool _reconcilingMoreStack;
+		bool _transferredStackToMore;
+
+		internal bool IsMoreTabIndex => _isInMoreTab;
+
+		public bool IsInMoreTab
+		{
+			get => ParentViewController is UITabBarController controller
+				? (_isInMoreTab || _transferredStackToMore) &&
+					controller.UsesMoreNavigationForStack(this, ShellSection, _isInMoreTab, _renderer?.ViewController)
+				: _isInMoreTab;
+			set => _isInMoreTab = value;
+		}
 
 		public ShellSection ShellSection
 		{
@@ -408,6 +421,7 @@ namespace Microsoft.Maui.Controls.Platform.Compatibility
 
 		void IDisconnectable.Disconnect()
 		{
+			_transferredStackToMore = false;
 			_tabRegistrationGeneration++;
 			_nativeNavigationRegistrations.Clear();
 			_nativeTabRegistrations.Clear();
@@ -861,7 +875,7 @@ namespace Microsoft.Maui.Controls.Platform.Compatibility
 				// UINavigationItem.BackAction requires iOS 16.0+; UIAction.Create requires iOS 14.0+.
 				if (OperatingSystem.IsIOSVersionAtLeast(16) || OperatingSystem.IsMacCatalystVersionAtLeast(16))
 				{
-					viewController.NavigationItem.BackAction = UIAction.Create((e) => SendPop(tabBarController.MoreNavigationController.TopViewController));
+					SetMoreNavigationBackAction(viewController);
 				}
 				CompleteMoreNavigationAfterTransition(tabBarController, viewController);
 			}
@@ -935,6 +949,41 @@ namespace Microsoft.Maui.Controls.Platform.Compatibility
 			}
 
 			return this;
+		}
+
+		void SetMoreNavigationBackAction(UIViewController controller)
+		{
+			if (OperatingSystem.IsIOSVersionAtLeast(16) || OperatingSystem.IsMacCatalystVersionAtLeast(16))
+				controller.NavigationItem.BackAction = UIAction.Create((e) => SendPop(ActiveNavigationController().TopViewController));
+		}
+
+		internal bool ReconcileMoreNavigationStack(UITabBarController controller, bool useMore)
+		{
+			if (_reconcilingMoreStack || (!_isInMoreTab && !_transferredStackToMore) || _renderer?.ViewController is not { } root)
+				return false;
+
+			_reconcilingMoreStack = true;
+			try
+			{
+				if (!controller.ReconcileMoreNavigationStack(this, root, ShellSection.Stack, useMore))
+					return false;
+
+				_transferredStackToMore = useMore;
+				if (useMore)
+				{
+					for (int i = 1; i < ShellSection.Stack.Count; i++)
+					{
+						if (ShellSection.Stack[i]?.Handler is IPlatformViewHandler { ViewController: { } pageController })
+							SetMoreNavigationBackAction(pageController);
+					}
+				}
+				_pendingViewControllers = null;
+				return true;
+			}
+			finally
+			{
+				_reconcilingMoreStack = false;
+			}
 		}
 
 		UIViewController[] NavigationViewControllers()

@@ -179,6 +179,7 @@ namespace Microsoft.Maui.Controls.Handlers
             DisposeNavigationResources();
             _shellContext = null;
             _rootViewController = null;
+            _transferredStackToMore = false;
             _header = null;
             _rootTracker = null;
             _currentContent = null;
@@ -313,6 +314,9 @@ namespace Microsoft.Maui.Controls.Handlers
             UINavigationController navigationController,
             UIViewController viewController)
         {
+            if (_reconcilingMoreStack)
+                return;
+
             _interactivePopGesturePending = false;
 
             // Resolve an interactive-pop completion that was started in OnInteractivePopCompleted.
@@ -1046,7 +1050,7 @@ namespace Microsoft.Maui.Controls.Handlers
 
             _trackers[page] = tracker;
 
-            if (_isInMoreTab && _navigationController.ParentViewController is UITabBarController tabBarController)
+            if (IsInMoreTab && _navigationController.ParentViewController is UITabBarController tabBarController)
             {
                 var moreNavigationController = tabBarController.MoreNavigationController;
                 NavigateInMore(
@@ -1060,7 +1064,7 @@ namespace Microsoft.Maui.Controls.Handlers
                         moreNavigationController.PushViewController(pageViewController, animated);
                         if (OperatingSystem.IsIOSVersionAtLeast(16) || OperatingSystem.IsMacCatalystVersionAtLeast(16))
                         {
-                            pageViewController.NavigationItem.BackAction = UIAction.Create((e) => SendPop(moreNavigationController.TopViewController));
+                            SetMoreNavigationBackAction(pageViewController);
                         }
                     },
                     () => completionSource?.TrySetResult(true));
@@ -1112,7 +1116,11 @@ namespace Microsoft.Maui.Controls.Handlers
                 return true;
             }
 
-            if (ActiveViewControllers().Length < navigationBar.Items!.Length)
+            // The More bar includes the system list, which isn't part of the section's active stack.
+            var stackCount = ReferenceEquals(navigationController, _navigationController)
+                ? _navManager?.ActiveViewControllers().Length ?? 0
+                : navigationController.ViewControllers?.Length ?? 0;
+            if (stackCount < navigationBar.Items!.Length)
             {
                 return true;
             }
@@ -1666,8 +1674,63 @@ namespace Microsoft.Maui.Controls.Handlers
         /// </summary>
         internal bool IsInMoreTab
         {
-            get => _isInMoreTab;
+            get => _navigationController?.ParentViewController is UITabBarController controller
+                ? (_isInMoreTab || _transferredStackToMore) &&
+                    controller.UsesMoreNavigationForStack(_navigationController, ((IElementHandler)this).VirtualView as ShellSection,
+                        _isInMoreTab, _rootViewController)
+                : _isInMoreTab;
             set => _isInMoreTab = value;
+        }
+
+        internal bool IsMoreTabIndex => _isInMoreTab;
+
+        bool _reconcilingMoreStack;
+        bool _transferredStackToMore;
+
+        void SetMoreNavigationBackAction(UIViewController controller)
+        {
+            if (OperatingSystem.IsIOSVersionAtLeast(16) || OperatingSystem.IsMacCatalystVersionAtLeast(16))
+            {
+                var handler = new WeakReference<ShellSectionHandler>(this);
+                controller.NavigationItem.BackAction = UIAction.Create(_ =>
+                {
+                    if (handler.TryGetTarget(out var section))
+                        section.SendPop();
+                });
+            }
+        }
+
+        internal bool ReconcileMoreNavigationStack(UITabBarController controller, bool useMore)
+        {
+            if (_reconcilingMoreStack || (!_isInMoreTab && !_transferredStackToMore) ||
+                ((IElementHandler)this).VirtualView is not ShellSection section ||
+                _rootViewController is not { } root)
+                return false;
+
+            _reconcilingMoreStack = true;
+            try
+            {
+                if (!controller.ReconcileMoreNavigationStack(_navigationController, root, section.Stack, useMore))
+                    return false;
+
+                _transferredStackToMore = useMore;
+                if (useMore)
+                {
+                    for (int i = 1; i < section.Stack.Count; i++)
+                    {
+                        if (section.Stack[i]?.Handler is IPlatformViewHandler { ViewController: { } pageController })
+                            SetMoreNavigationBackAction(pageController);
+                    }
+                }
+                _navManager?.ClearPendingViewControllers();
+                if (_navigationController.TopViewController is { } top)
+                    _navManager?.UpdateTopVCCache(top);
+                return true;
+            }
+            finally
+            {
+                _reconcilingMoreStack = false;
+            }
         }
 
         #endregion
@@ -1873,7 +1936,7 @@ namespace Microsoft.Maui.Controls.Handlers
 
         UINavigationController ActiveNavigationController()
         {
-            if (_isInMoreTab &&
+            if (IsInMoreTab &&
                 _navigationController.ParentViewController is UITabBarController tabBarController)
             {
                 return tabBarController.MoreNavigationController;
