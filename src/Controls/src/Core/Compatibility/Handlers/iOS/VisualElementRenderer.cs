@@ -6,13 +6,23 @@ using UIKit;
 
 namespace Microsoft.Maui.Controls.Handlers.Compatibility
 {
-	public abstract partial class VisualElementRenderer<TElement> : UIView, IPlatformViewHandler, IElementHandler, IPlatformMeasureInvalidationController
+	public abstract partial class VisualElementRenderer<TElement> : UIView, IPlatformViewHandler, IElementHandler, IPlatformMeasureInvalidationController,
+		Microsoft.Maui.Platform.IRefreshesContentRolesAfterMapping
 		where TElement : Element, IView
 	{
 		bool _invalidateParentWhenMovedToWindow;
-		object? IElementHandler.PlatformView => Subviews.Length > 0 ? Subviews[0] : this;
+		object? IElementHandler.PlatformView =>
+			Handle == IntPtr.Zero ? null : Subviews.Length > 0 ? Subviews[0] : this;
 
 		public virtual UIViewController? ViewController => null;
+
+		protected override void Dispose(bool disposing)
+		{
+			if (disposing)
+				PropertyMapperPassScope.InvalidatePasses(this);
+
+			base.Dispose(disposing);
+		}
 
 		static partial void ProcessAutoPackage(Maui.IElement element)
 		{

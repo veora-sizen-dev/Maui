@@ -22,6 +22,8 @@ namespace Microsoft.Maui.Handlers
 		public override void SetVirtualView(IView view)
 		{
 			base.SetVirtualView(view);
+			if (!ReferenceEquals(((IElementHandler)this).VirtualView, view))
+				return;
 
 			_ = PlatformView ?? throw new InvalidOperationException($"{nameof(PlatformView)} should have been set by base class.");
 			_ = VirtualView ?? throw new InvalidOperationException($"{nameof(VirtualView)} should have been set by base class.");
@@ -53,7 +55,25 @@ namespace Microsoft.Maui.Handlers
 			=> handler.PlatformView.IsRefreshing = handler.VirtualView.IsRefreshing;
 
 		public static void MapContent(IRefreshViewHandler handler, IRefreshView refreshView)
-			=> UpdateContent(handler);
+		{
+			if (handler.PlatformView is not { } platformView || handler.VirtualView is not { } owner)
+				return;
+
+			var content = GetContent(owner);
+			var context = handler.MauiContext;
+			var nativeContent = content is not null && context is not null ? content.ToPlatform(context) : null;
+
+			// Child mappings can replace content or disconnect this handler during conversion.
+			if (platformView.Handle == IntPtr.Zero
+				|| !ReferenceEquals(((IElementHandler)handler).PlatformView, platformView)
+				|| !ReferenceEquals(((IElementHandler)handler).VirtualView, owner)
+				|| !ReferenceEquals(handler.MauiContext, context)
+				|| !ReferenceEquals(GetContent(owner), content))
+				return;
+
+			platformView.UpdatePlatformContent(nativeContent);
+			Platform.SemanticExtensions.ContentMapped(handler);
+		}
 
 		public static void MapRefreshColor(IRefreshViewHandler handler, IRefreshView refreshView)
 			=> UpdateRefreshColor(handler);
@@ -70,18 +90,8 @@ namespace Microsoft.Maui.Handlers
 			ViewHandler.MapIsEnabled(handler, refreshView);
 		}
 
-		static void UpdateContent(IRefreshViewHandler handler)
-		{
-			if (handler.VirtualView is IContentView cv && cv.PresentedContent is IView view)
-			{
-				handler.PlatformView.UpdateContent(view, handler.MauiContext);
-			}
-			else
-			{
-				handler.PlatformView.UpdateContent(handler.VirtualView.Content, handler.MauiContext);
-			}
-
-		}
+		static IView? GetContent(IRefreshView view) =>
+			(view as IContentView)?.PresentedContent ?? view.Content;
 
 		static void UpdateRefreshColor(IRefreshViewHandler handler)
 		{

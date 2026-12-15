@@ -1,6 +1,16 @@
 ﻿using System;
+#if __IOS__ || MACCATALYST
+using System.Collections.Generic;
+#endif
 #if HANDLER_INSTRUMENTATION
 using Microsoft.Maui.Diagnostics;
+#endif
+#if MACCATALYST
+using NativeDatePicker = UIKit.UIDatePicker;
+using NativeTimePicker = UIKit.UIDatePicker;
+#elif __IOS__
+using NativeDatePicker = Microsoft.Maui.Platform.MauiDatePicker;
+using NativeTimePicker = Microsoft.Maui.Platform.MauiTimePicker;
 #endif
 
 namespace Microsoft.Maui.Handlers
@@ -9,7 +19,7 @@ namespace Microsoft.Maui.Handlers
 	{
 		public static IPropertyMapper<IElement, IElementHandler> ElementMapper = new PropertyMapper<IElement, IElementHandler>()
 		{
-		};
+		}.TrackFrameworkMappings();
 
 		public static CommandMapper<IElement, IElementHandler> ElementCommandMapper = new CommandMapper<IElement, IElementHandler>()
 		{
@@ -58,6 +68,7 @@ namespace Microsoft.Maui.Handlers
 
 			bool setupPlatformView = oldVirtualView == null;
 
+			PropertyMapperPassScope.InvalidatePasses(this);
 			VirtualView = view;
 			if (PlatformView is null)
 			{
@@ -120,6 +131,11 @@ namespace Microsoft.Maui.Handlers
 				}
 			}
 
+#if __IOS__ || MACCATALYST
+			var contentHost = Platform.SemanticExtensions.RefreshesAfterContentMapping(this) ? GetContentRoleWriteTarget() : null;
+			using var contentRoleWrite = new Platform.SemanticExtensions.ContentRoleWriteScope(
+				contentHost is not null && !UsesOnlyFrameworkMappings ? contentHost : null, this);
+#endif
 #if HANDLER_INSTRUMENTATION
 			using (HandlerInstrumentation.Start("UpdateProperties", this, view))
 #endif
@@ -127,7 +143,29 @@ namespace Microsoft.Maui.Handlers
 				_mapper.UpdateProperties(this, VirtualView);
 			}
 
+			// A mapper can synchronously disconnect or attach another view.
+			if (!ReferenceEquals(VirtualView, view) || !_handlerState.HasFlag(ElementHandlerState.MappingProperties))
+				return;
+
 			_handlerState = ElementHandlerState.Connected;
+#if __IOS__ || MACCATALYST
+			if (this is IViewHandler contentHandler && Platform.SemanticExtensions.RefreshesAfterContentMapping(this))
+			{
+				using var refresh = Platform.SemanticExtensions.BeginContentRoleRefresh();
+				// A later mapper can supersede an explicit Content role during initial attachment.
+				bool? mappedRole = contentRoleWrite.Role.HasValue && contentHost is { Handle: var handle }
+					&& handle != IntPtr.Zero && ReferenceEquals(contentHost, PlatformView) && ReferenceEquals(view, VirtualView)
+					? contentHost.IsAccessibilityElement : null;
+				var presentedContent = GetPresentedContent(view);
+				Platform.SemanticExtensions.RefreshContentSemantics(contentHandler);
+				RestoreMappedContentRole(contentHost, view, presentedContent, mappedRole);
+				RefreshAncestorContentRoles();
+			}
+			else
+			{
+				RefreshAncestorContentRoles();
+			}
+#endif
 		}
 
 		public virtual void UpdateValue(string property)
@@ -135,16 +173,375 @@ namespace Microsoft.Maui.Handlers
 			if (VirtualView == null)
 				return;
 
+#if __IOS__ || MACCATALYST
+			if (property == nameof(IView.Semantics) && RuntimeFeature.IsAccessibilityContentHierarchyEnabled
+				&& this is IViewHandler handler && PlatformView is UIKit.UIView platformView)
+			{
+				bool canSkipRefresh = UsesOnlyFrameworkMappings;
+				bool wasAccessibleLeaf = canSkipRefresh && Platform.SemanticExtensions.IsAccessibleLeaf(handler, platformView);
+				bool wasExcludedStockControl = canSkipRefresh && !wasAccessibleLeaf && IsStockControlOutsideAccessibleBranch(handler, platformView);
+				Platform.SemanticExtensions.UpdateContentRoleMapping(_mapper, this, VirtualView, property);
+				// App mappings and custom providers can change other branches without changing this leaf's role.
+				if (!ReferenceEquals(platformView, PlatformView)
+					|| !((wasAccessibleLeaf && Platform.SemanticExtensions.IsAccessibleLeaf(handler, platformView))
+						|| (wasExcludedStockControl && IsStockControlOutsideAccessibleBranch(handler, platformView)))
+					|| Platform.SemanticExtensions.HasCustomContentRoleProvider(platformView.Superview))
+					RefreshAncestorContentRoles();
+				return;
+			}
+
+			if (property == nameof(IView.Opacity) && RuntimeFeature.IsAccessibilityContentHierarchyEnabled
+				&& this is IViewHandler opacityHandler && PlatformView is UIKit.UIView opacityView)
+			{
+				var opacityMapping = _mapper?.GetProperty(property);
+				bool isDefaultOpacityMapping = PropertyMapper.IsSameMapping(ViewHandler.DefaultOpacityMapping, opacityMapping);
+#if IOS
+				isDefaultOpacityMapping |= IsDefaultControlOpacityMapping(opacityView, opacityMapping);
+#endif
+				if (!isDefaultOpacityMapping
+					|| !Platform.SemanticExtensions.UsesDefaultAlphaSetter(opacityView)
+					|| (opacityHandler.ContainerView is UIKit.UIView container && !ReferenceEquals(container, opacityView)
+						&& !Platform.SemanticExtensions.UsesDefaultAlphaSetter(container)))
+				{
+					Platform.SemanticExtensions.UpdateContentRoleMapping(_mapper, this, VirtualView, property);
+					RefreshAncestorContentRoles();
+					return;
+				}
+
+				bool wasNonTransparent = Platform.SemanticExtensions.IsNonTransparent(opacityHandler, opacityView);
+				bool wasAccessibilityElement = opacityView.IsAccessibilityElement;
+				bool wasExcludedLabel = IsExcludedStockLabel(opacityView);
+				bool mayCrossZero = !wasNonTransparent || (VirtualView is IView view && (float)view.Opacity <= 0);
+				bool wasAccessible = mayCrossZero && wasNonTransparent
+					&& Platform.SemanticExtensions.IsAccessibleSubtree(opacityHandler, opacityView);
+				Platform.SemanticExtensions.UpdateContentRoleMapping(_mapper, this, VirtualView, property);
+				if (PlatformView is UIKit.UIView updatedView)
+				{
+					if (!ReferenceEquals(opacityView, updatedView))
+						RefreshAncestorContentRoles();
+					else
+					{
+						bool isNonTransparent = Platform.SemanticExtensions.IsNonTransparent(opacityHandler, updatedView);
+						bool changesAccessibleSubtree = wasNonTransparent != isNonTransparent
+							&& (!mayCrossZero || (isNonTransparent
+								? Platform.SemanticExtensions.IsAccessibleSubtree(opacityHandler, updatedView)
+								: wasAccessible));
+						bool isAccessibilityElement = updatedView.IsAccessibilityElement;
+						// A stable leaf or excluded stock label hides its provider. Other containers can
+						// change their entries at any alpha.
+						if (changesAccessibleSubtree
+							|| (wasNonTransparent && isNonTransparent && wasAccessibilityElement != isAccessibilityElement)
+							|| Platform.SemanticExtensions.HasCustomContentRoleProvider((wasAccessibilityElement && isAccessibilityElement)
+								|| (wasExcludedLabel && IsExcludedStockLabel(updatedView))
+								? updatedView.Superview : updatedView))
+							RefreshAncestorContentRoles();
+					}
+				}
+				return;
+			}
+
+			bool runningChanged = property == nameof(IActivityIndicator.IsRunning) && VirtualView is IActivityIndicator;
+			if (runningChanged && RuntimeFeature.IsAccessibilityContentHierarchyEnabled
+				&& PlatformView is UIKit.UIView indicator && IsDefaultActivityIndicatorRunningMapping(indicator)
+				&& (indicator.AccessibilityElementsHidden || indicator.Hidden))
+			{
+				Platform.SemanticExtensions.UpdateContentRoleMapping(_mapper, this, VirtualView, property);
+				if (!ReferenceEquals(indicator, PlatformView) || (!indicator.AccessibilityElementsHidden && !indicator.Hidden)
+					|| Platform.SemanticExtensions.HasCustomContentRoleProvider(indicator.Superview))
+					RefreshAncestorContentRoles();
+				return;
+			}
+
+			if (property == nameof(IContentView.Content) && Platform.SemanticExtensions.RefreshesAfterContentMapping(this)
+				&& this is IViewHandler contentHandler)
+			{
+				using var refresh = Platform.SemanticExtensions.BeginContentRoleRefresh();
+				var view = VirtualView;
+				var native = GetContentRoleWriteTarget();
+				using var roleWrite = new Platform.SemanticExtensions.ContentRoleWriteScope(UsesOnlyFrameworkMappings ? null : native);
+				Platform.SemanticExtensions.UpdateContentRoleMapping(_mapper, this, view, property);
+				bool? mappedRole = roleWrite.Role;
+				var presentedContent = GetPresentedContent(view);
+				Platform.SemanticExtensions.RefreshContentSemantics(contentHandler);
+				RestoreMappedContentRole(native, view, presentedContent, mappedRole);
+				RefreshAncestorContentRoles();
+				return;
+			}
+
+			if (property == Platform.SemanticExtensions.ExcludedWithChildrenPropertyName
+				&& RuntimeFeature.IsAccessibilityContentHierarchyEnabled && this is IViewHandler exclusionHandler)
+			{
+				// The stock exclusion mapper only toggles the subtree's hidden flag.
+				if (UsesOnlyFrameworkMappings && CanSkipDecorativeExclusionRefresh())
+				{
+					Platform.SemanticExtensions.UpdateContentRoleMapping(_mapper, this, VirtualView, property);
+					return;
+				}
+
+				using var refresh = Platform.SemanticExtensions.BeginContentRoleRefresh();
+				var owner = VirtualView;
+				var native = UsesOnlyFrameworkMappings ? null : GetContentRoleWriteTarget();
+				bool? mappedRole;
+				using (var roleWrite = new Platform.SemanticExtensions.ContentRoleWriteScope(native))
+				{
+					Platform.SemanticExtensions.UpdateContentRoleMapping(_mapper, this, owner, property);
+					mappedRole = roleWrite.Role;
+				}
+
+				if (mappedRole is { } role && ReferenceEquals(native, PlatformView) && ReferenceEquals(owner, VirtualView))
+				{
+					var presentedContent = GetPresentedContent(owner);
+					Platform.SemanticExtensions.RefreshContentSemantics(exclusionHandler);
+					if (native is { Handle: var handle } && handle != IntPtr.Zero
+						&& ReferenceEquals(native, PlatformView) && ReferenceEquals(owner, VirtualView)
+						&& ReferenceEquals(presentedContent, GetPresentedContent(owner)))
+						Platform.SemanticExtensions.RestoreContentRole(native, role);
+					RefreshAncestorContentRoles();
+				}
+				else
+					Platform.SemanticExtensions.ContentChanged(exclusionHandler, preserveMappedRole: true);
+				return;
+			}
+
+			if ((runningChanged || property == nameof(IView.Visibility))
+				&& RuntimeFeature.IsAccessibilityContentHierarchyEnabled && this is IViewHandler roleHandler)
+			{
+				var visibilityView = property == nameof(IView.Visibility) ? PlatformView as UIKit.UIView : null;
+				// App mappings can affect other branches. During a batched hide, queue the final
+				// ancestor refresh instead of probing each subtree beneath its already-hidden parent.
+				if (visibilityView is not null
+					&& (!PropertyMapper.IsSameMapping(ViewHandler.DefaultVisibilityMapping, _mapper?.GetProperty(property))
+						|| !Platform.SemanticExtensions.UsesDefaultHiddenSetter(visibilityView)
+						|| (roleHandler.ContainerView is UIKit.UIView wrapper && !ReferenceEquals(wrapper, visibilityView)
+							&& !Platform.SemanticExtensions.UsesDefaultHiddenSetter(wrapper))
+						|| Platform.SemanticExtensions.CanDeferVisibilityProbe(roleHandler, visibilityView)))
+					visibilityView = null;
+				bool wasAccessible = visibilityView is not null
+					&& Platform.SemanticExtensions.IsAccessibleSubtree(roleHandler, visibilityView);
+				Platform.SemanticExtensions.UpdateContentRoleMapping(_mapper, this, VirtualView, property);
+				if (visibilityView is null || wasAccessible || !ReferenceEquals(visibilityView, PlatformView)
+					|| Platform.SemanticExtensions.IsAccessibleSubtree(roleHandler, visibilityView)
+					|| Platform.SemanticExtensions.HasCustomContentRoleProvider(visibilityView.Superview))
+					RefreshAncestorContentRoles();
+				return;
+			}
+
+			if (property == nameof(Platform.IContentViewAccessibility.IsInAccessibleTree)
+				&& RuntimeFeature.IsAccessibilityContentHierarchyEnabled && this is IViewHandler)
+			{
+				Platform.SemanticExtensions.UpdateContentRoleMapping(_mapper, this, VirtualView, property);
+				RefreshAncestorContentRoles();
+				return;
+			}
+#endif
 			_mapper?.UpdateProperty(this, VirtualView, property);
 		}
+
+#if __IOS__ || MACCATALYST
+		const int MaxDecorativeExclusionProbeDepth = 16;
+
+		internal bool UsesOnlyFrameworkMappings => _mapper is PropertyMapper { HasOnlyFrameworkMappings: true };
+
+		private protected virtual bool IsDefaultActivityIndicatorRunningMapping(UIKit.UIView view) => false;
+
+#if IOS
+		private protected virtual bool IsDefaultControlOpacityMapping(UIKit.UIView view, Action<IElementHandler, IElement>? mapping) => false;
+#endif
+
+		static IView? GetPresentedContent(IElement view) =>
+			(view as IContentView)?.PresentedContent ?? (view as IRefreshView)?.Content;
+
+		UIKit.UIView? GetContentRoleWriteTarget() =>
+			PlatformView is UIKit.UIView native
+				&& native is Platform.ContentView or Platform.MauiRefreshView or Platform.MauiScrollView ? native : null;
+
+		void RestoreMappedContentRole(UIKit.UIView? native, IElement view, IView? presentedContent, bool? mappedRole)
+		{
+			if (native is { Handle: var handle } && handle != IntPtr.Zero
+				&& ReferenceEquals(native, PlatformView) && ReferenceEquals(view, VirtualView)
+				&& ReferenceEquals(presentedContent, GetPresentedContent(view)))
+				Platform.SemanticExtensions.RestoreContentMappedRole(native, view, mappedRole);
+		}
+
+		bool IsExcludedStockLabel(UIKit.UIView view) =>
+			IsStockLabel(view) && view.AccessibilityElementsHidden;
+
+		bool CanSkipDecorativeExclusionRefresh() =>
+			this is IViewHandler handler && PlatformView is UIKit.UIView native
+			&& IsDecorativeStockBranch(this, native, 0)
+			&& IsDecorativeStockRoot(handler, native)
+			&& !Platform.SemanticExtensions.HasCustomContentRoleProvider(native.Superview);
+
+		static bool IsDecorativeStockBranch(ElementHandler handler, UIKit.UIView native, int depth, bool ancestorExcluded = false)
+		{
+			// Leave unusually deep or customized trees to the normal bounded accessibility scan.
+			if (depth >= MaxDecorativeExclusionProbeDepth || !handler.UsesOnlyFrameworkMappings || native.Handle == IntPtr.Zero)
+				return false;
+
+			if (handler is ShapeViewHandler)
+				return IsDecorativeStockShape(handler, native)
+					&& !Platform.SemanticExtensions.HasCustomAccessibilityProvider(native);
+
+			if (handler.IsStockLabel(native)
+				&& (ancestorExcluded || native.Hidden
+					|| (handler.VirtualView is Platform.IContentViewAccessibility { IsInAccessibleTree: false }
+						&& !native.IsAccessibilityElement)))
+				return native.Subviews.Length == 0
+					&& !Platform.SemanticExtensions.HasCustomAccessibilityProvider(native, checkElementRole: false);
+
+			var handlerType = handler.GetType();
+			if (handlerType == typeof(LayoutHandler) && handler is LayoutHandler { UsedPlatformViewFactory: false }
+				&& native.GetType() == typeof(Platform.LayoutView) && !native.IsAccessibilityElement
+				&& handler.VirtualView is ILayout layout)
+			{
+				var subviews = native.Subviews;
+				if (subviews.Length != layout.Count || Platform.SemanticExtensions.HasCustomAccessibilityProvider(native))
+					return false;
+
+				HashSet<UIKit.UIView>? unmatched = null;
+				for (int i = 0; i < layout.Count; i++)
+				{
+					if (layout[i].Handler is not IViewHandler child || child.PlatformView is not UIKit.UIView childView)
+						return false;
+
+					var childRoot = child.ContainerView as UIKit.UIView ?? childView;
+					// ZIndex can change native order. Still prove that each native root is covered once.
+					if (unmatched is null && !ReferenceEquals(subviews[i], childRoot))
+					{
+						unmatched = new(ReferenceEqualityComparer.Instance);
+						for (int j = i; j < subviews.Length; j++)
+							unmatched.Add(subviews[j]);
+					}
+
+					if ((unmatched is not null && !unmatched.Remove(childRoot))
+						|| !IsDecorativeStockChild(child, native, depth + 1, ancestorExcluded))
+						return false;
+				}
+
+				return true;
+			}
+
+			if (handler is not ViewHandler { UsedPlatformViewFactory: false }
+				|| (handlerType != typeof(BorderHandler) && handlerType != typeof(ContentViewHandler))
+				|| native.GetType() != typeof(Platform.ContentView) || native.IsAccessibilityElement
+				|| handler.VirtualView is not IContentView content || content.Semantics is not null
+				|| content is Platform.IContentViewAccessibility { HasAccessibleGesture: true }
+					or Platform.IContentViewAccessibility { IsInAccessibleTree: true })
+				return false;
+
+			if (Platform.SemanticExtensions.HasCustomAccessibilityProvider(native))
+				return false;
+
+			var presented = content.PresentedContent;
+			int subviewCount = native.Subviews.Length;
+			return presented is null ? subviewCount == 0
+				: subviewCount == 1 && IsDecorativeStockChild(presented.Handler, native, depth + 1, ancestorExcluded);
+		}
+
+		internal static bool IsDecorativeStockChild(IElementHandler? child, UIKit.UIView parent, int depth = 0, bool ancestorExcluded = false)
+		{
+			return child is ElementHandler handler && child is IViewHandler viewHandler
+				&& handler.PlatformView is UIKit.UIView native
+				&& ReferenceEquals((viewHandler.ContainerView as UIKit.UIView ?? native).Superview, parent)
+				&& IsDecorativeStockRoot(viewHandler, native)
+				&& IsDecorativeStockBranch(handler, native, depth, ancestorExcluded);
+		}
+
+		static bool IsDecorativeStockRoot(IViewHandler handler, UIKit.UIView native)
+		{
+			var root = handler.ContainerView as UIKit.UIView ?? native;
+			return ReferenceEquals(root, native)
+				|| (root.GetType() == typeof(Platform.WrapperView) && root.Handle != IntPtr.Zero && !root.IsAccessibilityElement
+					&& root.Subviews is [var wrapped] && ReferenceEquals(wrapped, native)
+					&& !Platform.SemanticExtensions.HasCustomAccessibilityProvider(root));
+		}
+
+		static bool IsDecorativeStockShape(IElementHandler handler, UIKit.UIView native) =>
+			handler is ShapeViewHandler { IsStockShapeHandler: true, UsedPlatformViewFactory: false, UsesOnlyFrameworkMappings: true }
+			&& native.GetType() == typeof(Platform.MauiShapeView)
+			&& !native.IsAccessibilityElement && native.Subviews.Length == 0;
+
+		bool IsStockControlOutsideAccessibleBranch(IViewHandler handler, UIKit.UIView view) =>
+			(IsStockLabel(view) || (this is ButtonHandler { UsedPlatformViewFactory: false }
+				&& GetType() == typeof(ButtonHandler) && view.GetType() == typeof(UIKit.UIButton))
+				|| (this is BorderHandler { UsedPlatformViewFactory: false }
+					&& GetType() == typeof(BorderHandler) && view.GetType() == typeof(Platform.ContentView))
+				|| (this is ContentViewHandler { UsedPlatformViewFactory: false }
+					&& GetType() == typeof(ContentViewHandler) && view.GetType() == typeof(Platform.ContentView))
+				|| (this is RefreshViewHandler { UsedPlatformViewFactory: false }
+					&& GetType() == typeof(RefreshViewHandler) && view.GetType() == typeof(Platform.MauiRefreshView))
+				|| (this is ScrollViewHandler { UsedPlatformViewFactory: false }
+					&& GetType() == typeof(ScrollViewHandler) && view.GetType() == typeof(Platform.MauiScrollView))
+				|| (this is RadioButtonHandler { UsedPlatformViewFactory: false }
+					&& GetType() == typeof(RadioButtonHandler) && view.GetType() == typeof(Platform.SemanticSwitchContentView))
+				|| (this is ImageButtonHandler { UsedPlatformViewFactory: false }
+					&& GetType() == typeof(ImageButtonHandler) && view.GetType() == typeof(UIKit.UIButton))
+				|| (this is StepperHandler { UsedPlatformViewFactory: false }
+					&& GetType() == typeof(StepperHandler) && view.GetType() == typeof(UIKit.UIStepper))
+				|| (this is CheckBoxHandler { UsedPlatformViewFactory: false }
+					&& GetType() == typeof(CheckBoxHandler) && view.GetType() == typeof(Platform.MauiCheckBox))
+				|| (this is ImageHandler { UsedPlatformViewFactory: false }
+					&& GetType() == typeof(ImageHandler) && view.GetType() == typeof(Platform.MauiImageView))
+				|| (this is EntryHandler { UsedPlatformViewFactory: false }
+					&& GetType() == typeof(EntryHandler) && view.GetType() == typeof(Platform.MauiTextField))
+				|| (this is EditorHandler { UsedPlatformViewFactory: false }
+					&& GetType() == typeof(EditorHandler) && view.GetType() == typeof(Platform.MauiTextView))
+				|| (this is PickerHandler { UsedPlatformViewFactory: false }
+					&& GetType() == typeof(PickerHandler) && view.GetType() == typeof(Platform.MauiPicker))
+				|| (this is DatePickerHandler { UsedPlatformViewFactory: false }
+					&& GetType() == typeof(DatePickerHandler) && view.GetType() == typeof(NativeDatePicker))
+				|| (this is TimePickerHandler { UsedPlatformViewFactory: false }
+					&& GetType() == typeof(TimePickerHandler) && view.GetType() == typeof(NativeTimePicker))
+				|| (this is SliderHandler { UsedPlatformViewFactory: false }
+					&& GetType() == typeof(SliderHandler) && view.GetType() == typeof(UIKit.UISlider))
+				|| (this is ProgressBarHandler { UsedPlatformViewFactory: false }
+					&& GetType() == typeof(ProgressBarHandler) && view.GetType() == typeof(UIKit.UIProgressView))
+				|| (this is ActivityIndicatorHandler { UsedPlatformViewFactory: false }
+					&& GetType() == typeof(ActivityIndicatorHandler) && view.GetType() == typeof(Platform.MauiActivityIndicator))
+				|| (this is SwitchHandler { UsedPlatformViewFactory: false }
+					&& GetType() == typeof(SwitchHandler) && view.GetType() == typeof(UIKit.UISwitch))
+				|| (this is SearchBarHandler { UsedPlatformViewFactory: false }
+					&& GetType() == typeof(SearchBarHandler) && view.GetType() == typeof(Platform.MauiSearchBar)))
+			&& (!Platform.SemanticExtensions.IsAccessibleBranch(view)
+				|| (handler.ContainerView is Platform.WrapperView container && container.GetType() == typeof(Platform.WrapperView)
+					&& ReferenceEquals(view.Superview, container)
+					&& !Platform.SemanticExtensions.IsAccessibleBranch(container)));
+
+		bool IsStockLabel(UIKit.UIView view) =>
+			this is LabelHandler { UsedPlatformViewFactory: false } && GetType() == typeof(LabelHandler)
+				&& view.GetType() == typeof(Platform.MauiLabel);
+
+		void RefreshAncestorContentRoles()
+		{
+			if (this is IViewHandler && PlatformView is UIKit.UIView platformView)
+				Platform.SemanticExtensions.RefreshAncestorContentRoles(platformView);
+		}
+#endif
 
 		public virtual void Invoke(string command, object? args)
 		{
 			if (VirtualView == null)
 				return;
 
+#if __IOS__ || MACCATALYST
+			if (RuntimeFeature.IsAccessibilityContentHierarchyEnabled && this is ILayoutHandler
+				&& command is nameof(ILayoutHandler.Add) or nameof(ILayoutHandler.Remove)
+				or nameof(ILayoutHandler.Insert) or nameof(ILayoutHandler.Update) or nameof(ILayoutHandler.Clear))
+			{
+				using var refresh = Platform.SemanticExtensions.BeginContentRoleRefresh();
+				bool handlesRoleRefresh = CommandRefreshesContentRoles(command);
+				_commandMapper?.Invoke(this, VirtualView, command, args);
+				if (!handlesRoleRefresh)
+					RefreshAncestorContentRoles();
+				return;
+			}
+#endif
 			_commandMapper?.Invoke(this, VirtualView, command, args);
 		}
+
+#if __IOS__ || MACCATALYST
+		private protected virtual bool CommandRefreshesContentRoles(string command) => false;
+#endif
 
 		private protected abstract object OnCreatePlatformElement();
 
@@ -175,6 +572,7 @@ namespace Microsoft.Maui.Handlers
 
 		void IElementHandler.DisconnectHandler()
 		{
+			PropertyMapperPassScope.InvalidatePasses(this);
 			if (PlatformView != null && VirtualView != null)
 			{
 				var traversal = ViewExtensions.GetDisconnectTraversal(this, VirtualView);

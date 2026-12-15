@@ -876,6 +876,8 @@ namespace Microsoft.Maui.Platform
 		[UnconditionalSuppressMessage("Memory", "MEM0002", Justification = IUIViewLifeCycleEvents.UnconditionalSuppressMessage)]
 		EventHandler? _movedToWindow;
 
+		internal bool HasMovedToWindowListeners => _movedToWindow is not null;
+
 		/// <summary>
 		/// Event fired when this view is moved to a window (added to or removed from the view hierarchy).
 		/// This is part of the IUIViewLifeCycleEvents interface and allows subscribers to react to
@@ -1019,11 +1021,11 @@ namespace Microsoft.Maui.Platform
 
 		/// <summary>
 		/// Optional callback invoked by <see cref="AccessibilityActivate"/> when VoiceOver activates this view.
-		/// Set by GesturePlatformManager for container layouts with tap gestures to bypass UIKit's
+		/// Set by GesturePlatformManager for views with tap gestures to bypass UIKit's
 		/// simulated-touch path, which can be intermittently unreliable on macOS Catalyst.
 		/// </summary>
 		[System.Diagnostics.CodeAnalysis.UnconditionalSuppressMessage("Memory", "MEM0002",
-			Justification = "Callback captures only a WeakReference<GesturePlatformManager>, which is not an NSObject. No circular strong NSObject reference is created.")]
+			Justification = "The callback only holds weak references to the gesture manager and native activation view.")]
 		internal Func<bool>? AccessibilityActivateCallback { get; set; }
 
 		/// <inheritdoc/>

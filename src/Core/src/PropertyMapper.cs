@@ -21,6 +21,69 @@ namespace Microsoft.Maui
 	{
 		private protected readonly Dictionary<string, Action<IElementHandler, IElement>> _mapper = new(StringComparer.Ordinal);
 		IPropertyMapper[]? _chained;
+		WeakReference<IPropertyMapper>? _frameworkParent;
+		WeakReference<IPropertyMapper>[]? _frameworkParents;
+		bool _tracksFrameworkMappings;
+		bool _hasAppMappings;
+
+		internal PropertyMapper TrackFrameworkMappings()
+		{
+			// Chained is mutable, including through its array getter. A snapshot must not own removed mappers.
+			_frameworkParent = _chained is { Length: 1 } ? new(_chained[0]) : null;
+			_frameworkParents = _chained is { Length: > 1 }
+				? Array.ConvertAll(_chained, static parent => new WeakReference<IPropertyMapper>(parent))
+				: null;
+			_tracksFrameworkMappings = true;
+			return this;
+		}
+
+		internal bool HasOnlyFrameworkMappings =>
+			_tracksFrameworkMappings && !_hasAppMappings
+			&& (_frameworkParents is not null ? HasOnlyFrameworkParents(_frameworkParents)
+				: _frameworkParent is null ? _chained is null
+				: _chained is { Length: 1 } && MatchesFrameworkParent(_chained[0], _frameworkParent));
+
+		static bool MatchesFrameworkParent(IPropertyMapper chained, WeakReference<IPropertyMapper> expected) =>
+			expected.TryGetTarget(out var parent) && ReferenceEquals(chained, parent)
+				&& chained is PropertyMapper { HasOnlyFrameworkMappings: true };
+
+		bool HasOnlyFrameworkParents(WeakReference<IPropertyMapper>[] parents)
+		{
+			if (_chained is not { } chained || chained.Length != parents.Length)
+				return false;
+
+			for (int i = 0; i < parents.Length; i++)
+			{
+				if (!MatchesFrameworkParent(chained[i], parents[i]))
+					return false;
+			}
+
+			return true;
+		}
+
+		internal static void RegisterFrameworkMappings<TMapper>(TMapper mapper, Action<TMapper> register)
+			where TMapper : IPropertyMapper
+		{
+			if (mapper is not PropertyMapper { _tracksFrameworkMappings: true } tracked)
+			{
+				register(mapper);
+				return;
+			}
+
+			// Controls' own registrations must not mask an earlier app customization.
+			bool hadAppMappings = tracked._hasAppMappings;
+			register(mapper);
+			tracked._hasAppMappings = hadAppMappings;
+		}
+
+		internal static WeakReference<Action<IElementHandler, IElement>>? GetWeakMappingReference(
+			IPropertyMapper mapper, string key) =>
+			mapper.GetProperty(key) is { } mapping ? new(mapping) : null;
+
+		internal static bool IsSameMapping(
+			WeakReference<Action<IElementHandler, IElement>>? expected,
+			Action<IElementHandler, IElement>? actual) =>
+			expected?.TryGetTarget(out var mapping) == true && ReferenceEquals(mapping, actual);
 
 		// The merged view of this mapper (and its chain) is published as a single reference so that
 		// everything derived from one merge - the keys, the mappings, and the key->mapping cache - is
@@ -44,6 +107,7 @@ namespace Microsoft.Maui
 		protected virtual void SetPropertyCore(string key, Action<IElementHandler, IElement> action)
 		{
 			_mapper[key] = action;
+			_hasAppMappings |= _tracksFrameworkMappings;
 
 			ClearMergedMappers();
 		}
@@ -88,7 +152,7 @@ namespace Microsoft.Maui
 
 			// CachedMappers initially contains only the UpdateProperties keys which may not contain the key we are looking for.
 			// This should never happen, but there's a chance someone may have customized `GetKeys` to return a subset of the actual registered mapper keys.
-			var mapper = GetProperty(key);
+			var mapper = GetSnapshotMapping(key);
 			cachedMappers[key] = mapper;
 
 			if (mapper is not null)
@@ -172,7 +236,7 @@ namespace Microsoft.Maui
 #if HANDLER_INSTRUMENTATION
 				if (!HandlerInstrumentation.HasListeners)
 				{
-					for (int i = 0; i < mappers.Count; i++)
+					for (int i = 0; i < mappers.Count && !pass.IsInvalidated; i++)
 					{
 						pass.CurrentKeyIndex = i;
 						mappers[i](viewHandler, virtualView);
@@ -181,7 +245,7 @@ namespace Microsoft.Maui
 					return;
 				}
 
-				for (int i = 0; i < mappers.Count; i++)
+				for (int i = 0; i < mappers.Count && !pass.IsInvalidated; i++)
 				{
 					pass.CurrentKeyIndex = i;
 					using (HandlerInstrumentation.StartWhenListening("MapProperty", viewHandler, virtualView, keys[i]))
@@ -190,7 +254,7 @@ namespace Microsoft.Maui
 					}
 				}
 #else
-				for (int i = 0; i < mappers.Count; i++)
+				for (int i = 0; i < mappers.Count && !pass.IsInvalidated; i++)
 				{
 					pass.CurrentKeyIndex = i;
 					mappers[i](viewHandler, virtualView);
@@ -209,11 +273,27 @@ namespace Microsoft.Maui
 			set
 			{
 				_chained = value;
+				_hasAppMappings |= _tracksFrameworkMappings;
 				ClearMergedMappers();
 			}
 		}
 
 		void ClearMergedMappers() => _merged = null;
+
+		Action<IElementHandler, IElement>? GetSnapshotMapping(string key)
+		{
+			var mapping = GetProperty(key);
+#if IOS || MACCATALYST
+			if (mapping is not null && key == nameof(Platform.IContentViewAccessibility.IsInAccessibleTree))
+				return WrapAutomationRoleMapping(mapping);
+#endif
+			return mapping;
+		}
+
+#if IOS || MACCATALYST
+		static Action<IElementHandler, IElement> WrapAutomationRoleMapping(Action<IElementHandler, IElement> mapping) =>
+			(handler, view) => Platform.SemanticExtensions.ApplyAutomationRoleMapping(mapping, handler, view);
+#endif
 
 		public virtual IEnumerable<string> GetKeys()
 		{
@@ -248,7 +328,7 @@ namespace Microsoft.Maui
 
 			foreach (var key in keys)
 			{
-				var mapper = GetProperty(key)!;
+				var mapper = GetSnapshotMapping(key)!;
 				mappers.Add(mapper);
 				cachedMappers[key] = mapper;
 			}
@@ -343,6 +423,7 @@ namespace Microsoft.Maui
 			pass.Handler = handler;
 			pass.Keys = keys;
 			pass.CurrentKeyIndex = -1;
+			pass.IsInvalidated = false;
 
 			t_depth = depth + 1;
 
@@ -361,6 +442,17 @@ namespace Microsoft.Maui
 			pass.CurrentKeyIndex = -1;
 
 			t_depth = pass.Depth;
+		}
+
+		internal static void InvalidatePasses(IElementHandler handler)
+		{
+			// A callback in a nested pass can change an ancestor handler's attachment.
+			for (int i = t_depth - 1; i >= 0; i--)
+			{
+				var pass = t_passes![i];
+				if (ReferenceEquals(pass.Handler, handler))
+					pass.IsInvalidated = true;
+			}
 		}
 
 		/// <summary>
@@ -452,6 +544,8 @@ namespace Microsoft.Maui
 
 		/// <summary>The index in <see cref="Keys"/> of the key currently being mapped, or -1 if none.</summary>
 		public int CurrentKeyIndex;
+
+		public bool IsInvalidated;
 	}
 
 	public interface IPropertyMapper
@@ -483,6 +577,12 @@ namespace Microsoft.Maui
 		public PropertyMapper(params IPropertyMapper[] chained)
 			: base(chained)
 		{
+		}
+
+		internal new PropertyMapper<TVirtualView, TViewHandler> TrackFrameworkMappings()
+		{
+			base.TrackFrameworkMappings();
+			return this;
 		}
 
 		public Action<TViewHandler, TVirtualView> this[string key]

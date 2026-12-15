@@ -1990,6 +1990,13 @@ namespace Microsoft.Maui.Controls
 				this.RefreshPropertyValue(InputTransparentProperty, _inputTransparentExplicit);
 
 			var effectiveVisibilityChanged = false;
+#if IOS || MACCATALYST
+			using var visibilityRefresh = RuntimeFeature.IsAccessibilityContentHierarchyEnabled
+				&& (propertyName == null || propertyName == IsVisibleProperty.PropertyName)
+				&& Handler?.PlatformView is UIKit.UIView
+				? Microsoft.Maui.Platform.SemanticExtensions.BeginContentRoleRefresh()
+				: default;
+#endif
 			if (propertyName == null || propertyName == IsVisibleProperty.PropertyName)
 				effectiveVisibilityChanged = UpdateEffectiveVisibility();
 
@@ -2291,6 +2298,17 @@ namespace Microsoft.Maui.Controls
 			if (valueChanged && this.Batched && (property == HeightProperty.PropertyName || property == WidthProperty.PropertyName))
 				return;
 
+#if IOS || MACCATALYST
+			if (valueChanged && (property == nameof(IView.Opacity)
+				|| property == nameof(Microsoft.Maui.Platform.IContentViewAccessibility.IsInAccessibleTree)
+				|| property == AutomationProperties.ExcludedWithChildrenProperty.PropertyName
+				|| (property == nameof(IActivityIndicator.IsRunning) && this is IActivityIndicator)
+				|| (property == nameof(IContentView.Content) && this is IContentView or IRefreshView)))
+			{
+				UpdateHandlerValueWithContentRoleRefresh(property);
+				return;
+			}
+#endif
 			base.UpdateHandlerValue(property, valueChanged);
 		}
 

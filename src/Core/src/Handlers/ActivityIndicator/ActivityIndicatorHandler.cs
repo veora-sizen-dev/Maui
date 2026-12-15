@@ -29,7 +29,16 @@ namespace Microsoft.Maui.Handlers
 			[nameof(IActivityIndicator.Height)] = MapHeight,
 			[nameof(IActivityIndicator.Background)] = MapBackground,
 #endif
-		};
+		}.TrackFrameworkMappings();
+
+#if __IOS__ || MACCATALYST
+		static readonly System.WeakReference<System.Action<IElementHandler, IElement>>? DefaultIsRunningMapping =
+			PropertyMapper.GetWeakMappingReference(Mapper, nameof(IActivityIndicator.IsRunning));
+
+		private protected override bool IsDefaultActivityIndicatorRunningMapping(UIKit.UIView view) =>
+			GetType() == typeof(ActivityIndicatorHandler) && !UsedPlatformViewFactory && view.GetType() == typeof(PlatformView)
+				&& PropertyMapper.IsSameMapping(DefaultIsRunningMapping, _mapper.GetProperty(nameof(IActivityIndicator.IsRunning)));
+#endif
 
 		public static CommandMapper<IActivityIndicator, IActivityIndicatorHandler> CommandMapper = new(ViewCommandMapper);
 

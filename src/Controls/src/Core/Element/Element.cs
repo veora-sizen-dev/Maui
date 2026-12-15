@@ -1013,6 +1013,10 @@ namespace Microsoft.Maui.Controls
 			if (effect.IsAttached)
 				throw new InvalidOperationException("Cannot attach Effect to multiple sources");
 
+#if IOS || MACCATALYST
+			if (RuntimeFeature.IsAccessibilityContentHierarchyEnabled)
+				Microsoft.Maui.Platform.SemanticExtensions.NotifyHandlerLifecycleCallback();
+#endif
 			Effect effectToRegister = effect;
 			if (effect is RoutingEffect re && re.Inner != null)
 				effectToRegister = re.Inner;
@@ -1194,16 +1198,66 @@ namespace Microsoft.Maui.Controls
 		private protected virtual void OnHandlerChangedCore()
 		{
 			EffectControlProvider = (Handler != null) ? this : null;
-			HandlerChanged?.Invoke(this, EventArgs.Empty);
-
+			var handlerChanged = HandlerChanged;
+#if IOS || MACCATALYST
+			TrackHandlerLifecycleCallbacks(handlerChanged, changing: false);
+#endif
+			handlerChanged?.Invoke(this, EventArgs.Empty);
 			OnHandlerChanged();
 		}
 
 		private protected virtual void OnHandlerChangingCore(HandlerChangingEventArgs args)
 		{
-			HandlerChanging?.Invoke(this, args);
+			var handlerChanging = HandlerChanging;
+#if IOS || MACCATALYST
+			TrackHandlerLifecycleCallbacks(handlerChanging, changing: true);
+#endif
+			handlerChanging?.Invoke(this, args);
 			OnHandlerChanging(args);
 		}
+
+#if IOS || MACCATALYST
+		sealed class HandlerLifecycleDispatch(bool changing, bool changed)
+		{
+			internal bool Changing { get; } = changing;
+			internal bool Changed { get; } = changed;
+		}
+
+		static readonly ConditionalWeakTable<Type, HandlerLifecycleDispatch> s_handlerLifecycleDispatch = new();
+
+		HandlerLifecycleDispatch CacheHandlerLifecycleDispatch(Type type) =>
+			s_handlerLifecycleDispatch.GetValue(type, _ => new(
+				new Action<HandlerChangingEventArgs>(OnHandlerChanging).Method.DeclaringType.Assembly != typeof(Element).Assembly,
+				new Action(OnHandlerChanged).Method.DeclaringType.Assembly != typeof(Element).Assembly));
+
+		void TrackHandlerLifecycleCallbacks(Delegate callbacks, bool changing)
+		{
+			if (!RuntimeFeature.IsAccessibilityContentHierarchyEnabled)
+				return;
+
+			var type = GetType();
+			if (type.Assembly != typeof(Element).Assembly)
+			{
+				// Inspect virtual dispatch once per type, including inherited app overrides.
+				var dispatch = s_handlerLifecycleDispatch.TryGetValue(type, out var cached)
+					? cached : CacheHandlerLifecycleDispatch(type);
+				if (changing ? dispatch.Changing : dispatch.Changed)
+				{
+					Microsoft.Maui.Platform.SemanticExtensions.NotifyHandlerLifecycleCallback();
+					return;
+				}
+			}
+
+			foreach (var callback in Delegate.EnumerateInvocationList(callbacks))
+			{
+				if (callback.Target is not Platform.GestureManager)
+				{
+					Microsoft.Maui.Platform.SemanticExtensions.NotifyHandlerLifecycleCallback();
+					break;
+				}
+			}
+		}
+#endif
 
 		IElementHandler _previousHandler;
 		void SetHandler(IElementHandler newHandler)

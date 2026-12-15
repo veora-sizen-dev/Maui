@@ -28,11 +28,19 @@ namespace Microsoft.Maui.Hosting.Internal
 		{
 			if (TryGetVirtualViewHandlerServiceType(type) is Type serviceType
 				&& InternalCollection.TryGetService(serviceType, out ServiceDescriptor? serviceDescriptor)
-				&& serviceDescriptor is not null
-				&& GetService(serviceType, implementationFactoryServiceProvider) is IElementHandler handler)
+				&& serviceDescriptor is not null)
 			{
-				HotReload.MauiHotReloadHelper.RegisterHandlerType(serviceDescriptor, handler.GetType());
-				return handler;
+#if IOS || MACCATALYST
+				if (RuntimeFeature.IsAccessibilityContentHierarchyEnabled
+					&& serviceDescriptor is not MauiHandlersCollectionExtensions.FrameworkHandlerServiceDescriptor
+					&& serviceDescriptor.ImplementationFactory is not null)
+					Platform.SemanticExtensions.NotifyHandlerLifecycleCallback();
+#endif
+				if (GetService(serviceType, implementationFactoryServiceProvider) is IElementHandler handler)
+				{
+					HotReload.MauiHotReloadHelper.RegisterHandlerType(serviceDescriptor, handler.GetType());
+					return handler;
+				}
 			}
 
 			if (TryGetElementHandlerAttribute(type, out var elementHandlerAttribute))
