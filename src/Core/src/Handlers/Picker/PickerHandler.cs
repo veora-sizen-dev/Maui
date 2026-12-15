@@ -32,6 +32,14 @@ namespace Microsoft.Maui.Handlers
 			[nameof(IPicker.IsOpen)] = MapIsOpen,
 		};
 
+#if ANDROID || IOS || MACCATALYST || WINDOWS
+		internal static readonly System.Action<IElementHandler, IElement>? DefaultItemsMapping =
+			Mapper.GetProperty(nameof(IPicker.Items));
+
+		internal static readonly System.Action<IElementHandler, IElement>? DefaultSelectedIndexMapping =
+			Mapper.GetProperty(nameof(IPicker.SelectedIndex));
+#endif
+
 		public static CommandMapper<IPicker, IPickerHandler> CommandMapper = new(ViewCommandMapper)
 		{
 #if ANDROID

@@ -21,7 +21,7 @@ namespace Microsoft.Maui.Controls
 		BindableProperty _targetProperty;
 		WeakReference<BindableObject> _weakTarget;
 		SetterSpecificity _specificity;
-		BindableObject _proxyObject;
+		ProxyElement _proxyObject;
 		BindableProperty[] _bpProxies;
 		bool _applying;
 
@@ -107,7 +107,9 @@ namespace Microsoft.Maui.Controls
 
 		internal static readonly object DoNothing = new object(); // this object instance must be the same as Binding.DoNothing
 
-		internal override void Apply(bool fromTarget)
+		internal override void Apply(bool fromTarget) => Apply(fromTarget, BindableObject.SetValuePrivateFlags.Default);
+
+		internal void Apply(bool fromTarget, BindableObject.SetValuePrivateFlags privateAttributes)
 		{
 			if (_applying)
 				return;
@@ -154,11 +156,34 @@ namespace Microsoft.Maui.Controls
 					//https://docs.microsoft.com/en-us/dotnet/api/system.windows.data.imultivalueconverter.convertback?view=netframework-4.8#remarks
 					if (!(GetTargetValue(targetObject.GetValue(_targetProperty), null) is object[] values)) //converter failed
 						return;
+					bool cacheOutput = IsPickerOutputAncestorIndexBinding(targetObject);
+					var sourceFlags = privateAttributes & (BindableObject.SetValuePrivateFlags.SkipImplicitMultiBindingSourceUpdates |
+						BindableObject.SetValuePrivateFlags.OnlyContextMultiBindingSourceUpdates);
 					for (var i = 0; i < Math.Min(_bpProxies.Length, values.Length); i++)
 					{
 						if (ReferenceEquals(values[i], DoNothing) || ReferenceEquals(values[i], BindableProperty.UnsetValue))
 							continue;
-						_proxyObject.SetValue(_bpProxies[i], values[i]);
+						if (cacheOutput && Bindings[i].HasOutgoingBindingContextSource(_proxyObject))
+						{
+							// The ancestor callback writes the cached selection after resolving the incoming owner.
+							_proxyObject.SetValueCore(_bpProxies[i], values[i],
+								SetValueFlags.ClearOneWayBindings | SetValueFlags.ClearDynamicResource,
+								BindableObject.SetValuePrivateFlags.SkipSourceUpdate, SetterSpecificity.ManualValueSetter);
+						}
+						else if (sourceFlags == BindableObject.SetValuePrivateFlags.Default)
+							_proxyObject.SetValue(_bpProxies[i], values[i]);
+						else if (sourceFlags == BindableObject.SetValuePrivateFlags.SkipImplicitMultiBindingSourceUpdates
+							? !Bindings[i].HasOutgoingBindingContextSource(_proxyObject)
+							: Bindings[i] is MultiBinding || ShouldReplayOutputChild(targetObject, Bindings[i]))
+						{
+							var setFlags = SetValueFlags.ClearOneWayBindings | SetValueFlags.ClearDynamicResource;
+							// A nested proxy may already cache this value from updating only its independent children.
+							if (sourceFlags == BindableObject.SetValuePrivateFlags.OnlyContextMultiBindingSourceUpdates &&
+								Bindings[i] is MultiBinding)
+								setFlags |= SetValueFlags.RaiseOnEqual;
+							_proxyObject.SetValueCore(_bpProxies[i], values[i],
+								setFlags, sourceFlags, SetterSpecificity.ManualValueSetter);
+						}
 					}
 				}
 				finally
@@ -166,7 +191,30 @@ namespace Microsoft.Maui.Controls
 					_applying = false;
 				}
 
+				static bool ShouldReplayOutputChild(BindableObject target, BindingBase child)
+				{
+					while (target is ProxyElement proxy)
+						target = proxy.Parent;
+
+					return target is Picker picker && picker.ShouldReplayOutputSelectionChild(child);
+				}
+
 			}
+		}
+
+		bool IsPickerOutputAncestorIndexBinding(BindableObject target, bool requireStandalone = true)
+		{
+			BindingBase binding = this;
+			var property = _targetProperty;
+			while (target is ProxyElement proxy)
+			{
+				property = proxy.TargetProperty;
+				target = proxy.Parent;
+				binding = target?.GetContext(property)?.Bindings.GetValue();
+			}
+
+			return target is Picker picker && property == Picker.SelectedIndexProperty &&
+				picker.IsOutputAncestorIndexBinding(binding, requireStandalone);
 		}
 
 		internal override void Apply(object context, BindableObject targetObject, BindableProperty targetProperty, bool fromBindingContextChanged, SetterSpecificity specificity)
@@ -185,7 +233,7 @@ namespace Microsoft.Maui.Controls
 			if (!ReferenceEquals(currentTarget, targetObject))
 			{
 				_weakTarget = new WeakReference<BindableObject>(targetObject);
-				_proxyObject = new ProxyElement() { Parent = targetObject as Element };
+				_proxyObject = new ProxyElement(targetProperty) { Parent = targetObject as Element };
 				_targetProperty = targetProperty;
 
 				if (_bpProxies == null)
@@ -193,10 +241,17 @@ namespace Microsoft.Maui.Controls
 					_bpProxies = new BindableProperty[Bindings.Count];
 					_applying = true;
 					var bindingMode = Mode == BindingMode.Default ? targetProperty.DefaultBindingMode : Mode;
+					var relativeSourceTarget = targetObject as Element;
+					if (targetObject is ProxyElement && IsPickerOutputAncestorIndexBinding(targetObject, requireStandalone: false))
+					{
+						// Keep the Picker in the ancestor search without adding intermediate proxy contexts.
+						while (relativeSourceTarget is ProxyElement { Parent: ProxyElement parent })
+							relativeSourceTarget = parent;
+					}
 					for (var i = 0; i < Bindings.Count; i++)
 					{
 						var binding = Bindings[i];
-						binding.RelativeSourceTargetOverride = targetObject as Element;
+						binding.RelativeSourceTargetOverride = relativeSourceTarget;
 						var bp = _bpProxies[i] = BindableProperty.Create($"mb-proxy{i}", typeof(object), typeof(MultiBinding), null, bindingMode, propertyChanged: OnBindingChanged);
 						_proxyObject.SetBinding(bp, binding);
 					}
@@ -244,8 +299,63 @@ namespace Microsoft.Maui.Controls
 			}
 		}
 
-		class ProxyElement : Element
+		internal class ProxyElement(BindableProperty targetProperty) : Element
 		{
+			internal BindableProperty TargetProperty { get; } = targetProperty;
+			internal bool RefreshTargetOnAncestorUpdate { get; set; }
+
+			internal bool ShouldNotifyOnEqualAncestorUpdate(BindableProperty property, object value) =>
+				RefreshTargetOnAncestorUpdate && Parent is Picker { IsRebindingSelection: false } &&
+				Equals(GetValue(property), value);
+		}
+
+		internal void RefreshTargetOnNextAncestorUpdate()
+		{
+			if (_proxyObject is { } proxy)
+				proxy.RefreshTargetOnAncestorUpdate = true;
+		}
+
+		internal void ReapplyOutgoingChildrenForBindingContextChange(bool refreshTarget = false, bool includeNested = false)
+		{
+			if (_applying || _bpProxies is not { } properties || _proxyObject is not { } proxyObject)
+				return;
+
+			// Don't run the converter with a mix of outgoing and incoming inputs.
+			bool changed = false;
+			_applying = true;
+			try
+			{
+				for (var i = 0; i < properties.Length; i++)
+				{
+					if (!ReferenceEquals(proxyObject, _proxyObject))
+						return;
+
+					var property = properties[i];
+					var context = proxyObject.GetContext(property);
+					if (context?.Bindings.GetValue() is not { } binding)
+						continue;
+					if (includeNested && binding is MultiBinding nested)
+					{
+						nested.ReapplyOutgoingChildrenForBindingContextChange(includeNested: true);
+						continue;
+					}
+					if (!binding.HasOutgoingBindingContextSource(proxyObject))
+						continue;
+
+					var previous = proxyObject.GetValue(property);
+					var specificity = context.Bindings.GetSpecificity();
+					binding.Unapply(fromBindingContextChanged: true);
+					binding.Apply(proxyObject.BindingContext, proxyObject, property, fromBindingContextChanged: true, specificity);
+					changed |= !Equals(previous, proxyObject.GetValue(property));
+				}
+			}
+			finally
+			{
+				_applying = false;
+			}
+
+			if ((changed || refreshTarget) && ReferenceEquals(proxyObject, _proxyObject))
+				Apply(fromTarget: false);
 		}
 
 		object[] GetValueArray()
@@ -288,7 +398,11 @@ namespace Microsoft.Maui.Controls
 		void OnBindingChanged(BindableObject bindable, object oldValue, object newValue)
 		{
 			if (!_applying)
+			{
+				if (_proxyObject is { RefreshTargetOnAncestorUpdate: true } proxy && ReferenceEquals(proxy, bindable))
+					proxy.RefreshTargetOnAncestorUpdate = false;
 				Apply(fromTarget: false);
+			}
 		}
 
 		internal void RefreshBindingsFromContext()
