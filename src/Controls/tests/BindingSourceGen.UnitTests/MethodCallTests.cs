@@ -355,6 +355,213 @@ public class MethodCallTests
 	}
 
 	[Fact]
+	public void NullObjectInPathFallsBackAndGetterExceptionsAreThrown()
+	{
+		var values = RunScenario("""
+			using System;
+			using System.ComponentModel;
+			using Microsoft.Maui.Controls;
+			public class Node : INotifyPropertyChanged
+			{
+				public Node Child { get; set; } = null!;
+				public Node? Conditional { get; set; }
+				public bool Throw { get; set; }
+				public string Name => Throw ? ((string)null!).Trim() : "Name";
+				public event PropertyChangedEventHandler? PropertyChanged;
+			}
+			public static class Scenario
+			{
+				public static string?[] Run()
+				{
+					var vm = new Node();
+					var label = new Label { BindingContext = vm };
+					label.SetBinding(Label.TextProperty, static (Node p) => p.Child.Name, BindingMode.OneWay, fallbackValue: "Fallback");
+					var nullChild = label.Text;
+					label.SetBinding(Label.TextProperty, static (Node p) => p.Conditional?.Child.Name, BindingMode.OneWay, fallbackValue: "Fallback", targetNullValue: "Null");
+					var nullConditional = label.Text;
+					string? thrown = null;
+					try
+					{
+						label.BindingContext = new Node { Child = new Node { Throw = true } };
+						label.SetBinding(Label.TextProperty, static (Node p) => p.Child.Name, BindingMode.OneWay, fallbackValue: "Fallback");
+					}
+					catch (NullReferenceException)
+					{
+						thrown = "NullReferenceException";
+					}
+
+					return new[] { nullChild, nullConditional, thrown };
+				}
+			}
+			""");
+		Assert.Equal(["Fallback", "Null", "NullReferenceException"], values);
+	}
+
+	[Fact]
+	public void ConditionalMethodArgumentPassesNullWithoutFallingBack()
+	{
+		var values = RunScenario("""
+			#nullable enable
+			using Microsoft.Maui.Controls;
+			public class Node
+			{
+				public Node? Child { get; set; }
+				public Node Next { get; set; } = null!;
+				public string Name { get; set; } = "";
+				public Node Pick(string? name) => new Node { Name = name ?? "null argument" };
+			}
+			public static class Scenario
+			{
+				public static string?[] Run()
+				{
+					var label = new Label { BindingContext = new Node() };
+					label.SetBinding(Label.TextProperty, static (Node p) => p.Pick(p.Child?.Next.Name).Name,
+						BindingMode.OneWay, fallbackValue: "fallback");
+					var result = label.Text;
+					label.BindingContext = new Node { Child = new Node() };
+					return new[] { result, label.Text };
+				}
+			}
+			""");
+		Assert.Equal(["null argument", "fallback"], values);
+	}
+
+	[Theory]
+	[InlineData("p.Child.Name")]
+	[InlineData("p.Optional?.Child.Name")]
+	[InlineData("p.Pick(p.Child.Name).Name")]
+	[InlineData("p.Pick(p.Optional?.Child.Name).Name")]
+	public void GeneratedTwoWaySetterSkipsNullIntermediate(string path)
+	{
+		var values = RunScenario($$"""
+			#nullable enable
+			using Microsoft.Maui.Controls;
+			public class Node
+			{
+				public Node? Optional { get; set; }
+				public Node Child { get; set; } = null!;
+				public string Name { get; set; } = "";
+				public Node Pick(string? name) => Child;
+			}
+			public static class Scenario
+			{
+				public static string?[] Run()
+				{
+					var source = new Node { Child = new Node { Name = "initial" } };
+					source.Optional = source;
+					var label = new Label { BindingContext = source };
+					label.SetBinding(Label.TextProperty, static (Node p) => {{path}},
+						BindingMode.TwoWay, fallbackValue: "fallback");
+					var initial = label.Text;
+					source.Child = null!;
+					label.Text = "ignored";
+					var whenMissing = label.Text;
+					source.Child = new Node();
+					label.Text = "written";
+					return new[] { initial, whenMissing, source.Child.Name };
+				}
+			}
+			""");
+		Assert.Equal(["initial", "ignored", "written"], values);
+	}
+
+	[Theory]
+	[InlineData(false, false)]
+	[InlineData(true, false)]
+	[InlineData(true, true)]
+	public void GeneratedBindingDoesNotProbeArgumentsAfterUserException(bool getter, bool terminalCall)
+	{
+		var values = RunScenario($$"""
+			#nullable enable
+			using System;
+			using Microsoft.Maui.Controls;
+			public class Node
+			{
+				public static readonly NullReferenceException Failure = new("user exception");
+				public bool Fail { get; set; }
+				public Node First => this;
+				public Node Second => Fail ? null! : this;
+				public string Read => Fail ? throw Failure : "read";
+				public string Name { get; set; } = "";
+				public Node Pick(string first, string second) => this;
+			}
+			public static class Scenario
+			{
+				public static string?[] Run()
+				{
+					var source = new Node();
+					var label = new Label { BindingContext = source };
+					{{(getter ? "" : """
+					label.SetBinding(Label.TextProperty, static (Node p) => p.Pick(p.First.Read, p.Second.Name).Name,
+						BindingMode.OneWayToSource);
+					""")}}
+					source.Fail = true;
+					try
+					{
+						{{(getter ? $$"""
+						label.SetBinding(Label.TextProperty, static (Node p) => p.Pick(p.First.Read, p.Second.Name){{(terminalCall ? "" : ".Name")}},
+							BindingMode.OneTime, fallbackValue: "fallback");
+						""" : """label.Text = "edit";""")}}
+					}
+					catch (NullReferenceException ex) { return [ReferenceEquals(ex, Node.Failure).ToString()]; }
+					return ["swallowed"];
+				}
+			}
+			""");
+		Assert.Equal(["True"], values);
+	}
+
+	[Fact]
+	public void NullPathProbeRunsAfterTheThrowingGetterUnwinds()
+	{
+		var values = RunScenario("""
+			#nullable enable
+			using System;
+			using Microsoft.Maui.Controls;
+			public class Node
+			{
+				public Node Child { get; set; } = null!;
+				public Func<string> Read { get; set; } = () => "";
+				public string Name => Read();
+			}
+			public static class Scenario
+			{
+				public static string?[] Run()
+				{
+					var source = new Node();
+					var failure = new NullReferenceException("user exception");
+					var child = new Node();
+					source.Child = child;
+					child.Read = () =>
+					{
+						try
+						{
+							source.Child = null!;
+							throw failure;
+						}
+						finally
+						{
+							source.Child = child;
+						}
+					};
+					var label = new Label { BindingContext = source };
+					try
+					{
+						label.SetBinding(Label.TextProperty, static (Node p) => p.Child.Name,
+							BindingMode.OneWay, fallbackValue: "fallback");
+					}
+					catch (NullReferenceException ex) when (ReferenceEquals(failure, ex))
+					{
+						return new[] { ex.Message };
+					}
+					return new[] { label.Text };
+				}
+			}
+			""");
+		Assert.Equal(["user exception"], values);
+	}
+
+	[Fact]
 	public void UnavailableResultDoesNotPreventArgumentChangesFromRetrying()
 	{
 		var values = RunScenario("""
@@ -566,7 +773,7 @@ public class MethodCallTests
 		var code = result.GeneratedFiles.Values.Single(file => file.Contains("ThrowIfNull(setter)", StringComparison.Ordinal));
 		Assert.Contains("global::System.Action<global::Person, string> setter,", code, StringComparison.Ordinal);
 		Assert.Contains("bindingSetter = setter;", code, StringComparison.Ordinal);
-		Assert.DoesNotContain("Cannot set value on the source object.", code, StringComparison.Ordinal);
+		Assert.DoesNotContain(".ReadOnlySetter;", code, StringComparison.Ordinal);
 		Assert.DoesNotContain("source.Name = value", code, StringComparison.Ordinal);
 	}
 
@@ -590,7 +797,7 @@ public class MethodCallTests
 		AssertExtensions.AssertNoDiagnostics(result);
 		Assert.NotNull(result.Binding);
 		Assert.False(result.Binding.HasBindBack);
-		var code = result.GeneratedFiles.Values.Single(file => file.Contains("Cannot set value", StringComparison.Ordinal));
+		var code = result.GeneratedFiles.Values.Single(file => file.Contains(".ReadOnlySetter;", StringComparison.Ordinal));
 		Assert.DoesNotContain("ThrowIfNull(setter)", code, StringComparison.Ordinal);
 	}
 

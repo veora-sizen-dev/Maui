@@ -1,0 +1,20 @@
+<?xml version="1.0" encoding="utf-8" ?>
+<ContentPage xmlns="http://schemas.microsoft.com/dotnet/2021/maui"
+             xmlns:x="http://schemas.microsoft.com/winfx/2009/xaml"
+             xmlns:local="clr-namespace:Microsoft.Maui.Controls.Xaml.UnitTests"
+             x:Class="Microsoft.Maui.Controls.Xaml.UnitTests.Maui22078NullPath"
+             x:DataType="local:Maui22078NullPathModel">
+    <VerticalStackLayout>
+        <Label x:Name="ExpressionLabel" Text="{Child.Value}" />
+        <Label x:Name="MethodLabel" Text="{Binding Path='Format(Child.Value)', FallbackValue=missing}" />
+        <Label x:Name="IndexedLabel" Text="{= Items[0].Value}" />
+        <Label x:Name="CompoundLabel" Text="{= Child.Count + 1}" />
+        <Label x:Name="OrderedLabel" Text="{= Items[0].Value + Child.Value}" />
+        <Label x:Name="ExtensionLabel" Text="{= Child.Caption()}" />
+        <Label x:Name="ConditionalLabel" Text="{= Child?.Child.Value}" />
+        <Label x:Name="MethodReceiverLabel" Text="{= ReadItem().Value}" />
+        <Entry x:Name="ExpressionEntry" Text="{Child.Value}" />
+        <Entry x:Name="MethodEntry" Text="{Binding Path='Pick(Child.Value).Value', Mode=TwoWay}" />
+        <Entry x:Name="IndexedEntry" Text="{= Items[0].Value}" />
+    </VerticalStackLayout>
+</ContentPage>

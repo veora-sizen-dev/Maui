@@ -1425,7 +1425,7 @@ static class SetPropertyHelpers
 		var getterExpression = GetBindBackGetterExpression(analysis.TransformedExpression, setterType, compilation);
 		if ((getterExpression.Contains("?.") || getterExpression.Contains("?[")) && !getterExpression.EndsWith("!", StringComparison.Ordinal))
 			getterExpression += "!";
-		WriteExpressionBindingGetter(writer, inferGetterType, sourceTypeName, getterExpression, expressionType);
+		WriteExpressionBindingGetter(writer, inferGetterType, sourceTypeName, getterExpression, expressionType, dataTypeSymbol, rootType, null, compilation, analysis.Captures);
 
 		// UC intentionally skips the ExpressionNotSettable diagnostic (Descriptors.ExpressionNotSettable)
 		// that IC emits for TwoWay-default BPs with non-settable expressions. During hot reload,
@@ -1434,7 +1434,7 @@ static class SetPropertyHelpers
 		if (bindBack is not null)
 			WriteBindBackSetter(writer, bindBack);
 		else if (analysis.IsSettable && writeInfo.Kind == ExpressionWriteKind.DirectAssignment)
-			writer.WriteLine($"(__source, __value) => {analysis.TransformedExpression} = __value,");
+			WriteExpressionBindingSetter(writer, analysis.TransformedExpression, dataTypeSymbol, null, compilation);
 		else if (analysis.IsSettable && writeInfo.Kind == ExpressionWriteKind.StructCopyWriteback)
 			WriteStructCopyWritebackSetter(writer, writeInfo.Chain!);
 		else
@@ -1660,7 +1660,8 @@ static class SetPropertyHelpers
 			var getterExpression = GetBindBackGetterExpression(analysis.TransformedExpression, setterType, context.Compilation);
 			if ((getterExpression.Contains("?.") || getterExpression.Contains("?[")) && !getterExpression.EndsWith("!", StringComparison.Ordinal))
 				getterExpression += "!";
-			WriteExpressionBindingGetter(writer, inferGetterType, sourceTypeName, getterExpression, expressionType);
+			WriteExpressionBindingGetter(writer, inferGetterType, sourceTypeName, getterExpression, expressionType, dataTypeSymbol,
+				context.RootType as INamedTypeSymbol, context, context.Compilation, analysis.Captures);
 
 			// Generate setter if expression is a simple property chain AND the terminal property is writable
 			var writeInfo = GetExpressionWriteInfo(transformedExpression, dataTypeSymbol, context);
@@ -1670,7 +1671,7 @@ static class SetPropertyHelpers
 			}
 			else if (analysis.IsSettable && writeInfo.Kind == ExpressionWriteKind.DirectAssignment)
 			{
-				writer.WriteLine($"(__source, __value) => {analysis.TransformedExpression} = __value,");
+				WriteExpressionBindingSetter(writer, analysis.TransformedExpression, dataTypeSymbol, context, context.Compilation);
 			}
 			else if (analysis.IsSettable && writeInfo.Kind == ExpressionWriteKind.StructCopyWriteback)
 			{
@@ -1974,15 +1975,201 @@ static class SetPropertyHelpers
 			? "__CreateBinding("
 			: $"new global::Microsoft.Maui.Controls.Internals.TypedBinding<{sourceTypeName}, {propertyTypeName}>(");
 
-	static void WriteExpressionBindingGetter(IndentedTextWriter writer, bool inferGetterType, string sourceTypeName, string getterExpression, ITypeSymbol? type)
+	static void WriteExpressionBindingGetter(IndentedTextWriter writer, bool inferGetterType, string sourceTypeName, string getterExpression,
+		ITypeSymbol? type, ITypeSymbol dataType, INamedTypeSymbol? rootType, SourceGenContext? context, Compilation compilation, List<LocalCapture> captures)
 	{
 		var parameter = inferGetterType ? $"({sourceTypeName} __source)" : "__source";
+		var guard = new MethodArgumentGuard("__source");
+		var syntax = SyntaxFactory.ParseExpression(getterExpression);
+		var model = BindExpressionReceivers(ref syntax, sourceTypeName, rootType, compilation, captures);
+		var expression = new ExpressionReceiverRewriter(dataType, context, compilation, guard, model)
+			.Visit(syntax)!.ToFullString();
 		// Null-conditional access lifts a non-nullable value result; don't turn a missing owner into a successful default.
-		if (type is { IsValueType: true } && !IsNullableValueType(type)
-			&& (getterExpression.Contains("?.") || getterExpression.Contains("?[")))
-			writer.WriteLine($"{parameter} => ({getterExpression}) is {{ }} __result ? (__result, true) : (default, false),");
-		else
-			writer.WriteLine($"{parameter} => ({getterExpression}, true),");
+		var value = type is { IsValueType: true } && !IsNullableValueType(type)
+			&& (getterExpression.Contains("?.") || getterExpression.Contains("?["))
+				? $"({expression}) is {{ }} __result ? (__result, true) : (default, false)"
+				: $"({expression}, true)";
+		WriteGuardedExpression(writer, parameter, value, getter: true, guard.HasChecks);
+	}
+
+	static void WriteExpressionBindingSetter(IndentedTextWriter writer, string setterExpression, ITypeSymbol dataType,
+		SourceGenContext? context, Compilation compilation)
+	{
+		var guard = new MethodArgumentGuard("__source");
+		var expression = new ExpressionReceiverRewriter(dataType, context, compilation, guard)
+			.Visit(SyntaxFactory.ParseExpression(setterExpression))!.ToFullString();
+		WriteGuardedExpression(writer, "(__source, __value)", $"{expression} = __value", getter: false, guard.HasChecks);
+	}
+
+	static void WriteGuardedExpression(IndentedTextWriter writer, string parameter, string value, bool getter, bool guarded)
+	{
+		if (!guarded)
+		{
+			writer.WriteLine($"{parameter} => {value},");
+			return;
+		}
+
+		writer.WriteLine($"{parameter} =>");
+		writer.WriteLine("{");
+		writer.Indent++;
+		foreach (var line in MethodArgumentGuard.Setup.Split('\n'))
+			writer.WriteLine(line);
+		writer.WriteLine($"try {{ {(getter ? "return " : "")}{value}; }}");
+		writer.WriteLine($"{MethodArgumentGuard.Catch} {{ {(getter ? "return (default!, false); " : "")}}}");
+		writer.Indent--;
+		writer.WriteLine("},");
+	}
+
+	static SemanticModel? BindExpressionReceivers(ref ExpressionSyntax syntax, string sourceTypeName, INamedTypeSymbol? rootType,
+		Compilation compilation, List<LocalCapture> captures)
+	{
+		if (rootType is null || !syntax.DescendantNodesAndSelf().Any(node => node is InvocationExpressionSyntax or ConditionalAccessExpressionSyntax))
+			return null;
+		var declaration = rootType.DeclaringSyntaxReferences.Select(reference => reference.GetSyntax())
+			.OfType<TypeDeclarationSyntax>().FirstOrDefault(node => compilation.ContainsSyntaxTree(node.SyntaxTree));
+		if (declaration is null)
+			return null;
+
+		var name = "__MauiBindingReceiverProbe";
+		while (rootType.Name == name || !rootType.GetMembers(name).IsEmpty)
+			name += "_";
+		var captureCode = string.Join("\n", captures.Select(capture => $"var {capture.CaptureVariable} = this.{capture.InvocationExpression};"));
+		var probe = (MethodDeclarationSyntax)SyntaxFactory.ParseMemberDeclaration($$"""
+			private void {{name}}({{sourceTypeName}} __source)
+			{
+				{{captureCode}}
+				_ = (__mauiExpressionPlaceholder);
+			}
+			""")!;
+		var placeholder = probe.DescendantNodes().OfType<IdentifierNameSyntax>().Last();
+		var marker = new SyntaxAnnotation();
+		probe = probe.ReplaceNode(placeholder, syntax.WithAdditionalAnnotations(marker));
+		var tree = declaration.SyntaxTree;
+		var probeTree = tree.WithRootAndOptions(tree.GetRoot().ReplaceNode(declaration, declaration.AddMembers(probe)), tree.Options);
+		syntax = (ExpressionSyntax)probeTree.GetRoot().GetAnnotatedNodes(marker).Single();
+		return compilation.ReplaceSyntaxTree(tree, probeTree).GetSemanticModel(probeTree);
+	}
+
+	sealed class ExpressionReceiverRewriter(ITypeSymbol dataType, SourceGenContext? context, Compilation compilation, MethodArgumentGuard guard,
+		SemanticModel? model = null)
+		: CSharpSyntaxRewriter
+	{
+		Dictionary<ConditionalAccessExpressionSyntax, string>? _conditionalReceivers;
+		int _nextLocal;
+
+		public override SyntaxNode VisitMemberAccessExpression(MemberAccessExpressionSyntax node)
+		{
+			var rewritten = (MemberAccessExpressionSyntax)base.VisitMemberAccessExpression(node)!;
+			return rewritten.WithExpression(CheckReceiver(node.Expression, rewritten.Expression));
+		}
+
+		public override SyntaxNode VisitElementAccessExpression(ElementAccessExpressionSyntax node)
+		{
+			var rewritten = (ElementAccessExpressionSyntax)base.VisitElementAccessExpression(node)!;
+			return rewritten.WithExpression(CheckReceiver(node.Expression, rewritten.Expression));
+		}
+
+		public override SyntaxNode VisitConditionalAccessExpression(ConditionalAccessExpressionSyntax node)
+		{
+			if (model?.GetTypeInfo(node).Type is not { TypeKind: not (TypeKind.Error or TypeKind.Dynamic), IsAnonymousType: false } resultType
+				|| !node.WhenNotNull.DescendantNodesAndSelf().OfType<ExpressionSyntax>().Any(access => access switch
+				{
+					MemberAccessExpressionSyntax member => ConditionalOwner(member.Expression) == node && CanCheckReceiver(member.Expression),
+					ElementAccessExpressionSyntax element => ConditionalOwner(element.Expression) == node && CanCheckReceiver(element.Expression),
+					_ => false,
+				}))
+				return base.VisitConditionalAccessExpression(node)!;
+
+			var receiver = Visit(node.Expression)!.WithoutTrivia().ToFullString();
+			var local = $"__mauiBindingReceiver{_nextLocal++}";
+			var expressionRoot = node.Ancestors().TakeWhile(ancestor => ancestor is ExpressionSyntax).LastOrDefault() ?? node;
+			while (expressionRoot.DescendantTokens().Any(token => token.ValueText == local))
+				local += "_";
+			(_conditionalReceivers ??= new()).Add(node, local);
+			var branch = Visit(node.WhenNotNull)!.WithoutTrivia().ToFullString();
+			_conditionalReceivers.Remove(node);
+			return SyntaxFactory.ParseExpression($"({receiver} is {{ }} {local} ? {branch} : default({resultType.ToFQDisplayString()})!)")
+				.WithTriviaFrom(node);
+		}
+
+		public override SyntaxNode VisitMemberBindingExpression(MemberBindingExpressionSyntax node)
+			=> FindConditionalLocal(node) is { } local
+				? SyntaxFactory.MemberAccessExpression(SyntaxKind.SimpleMemberAccessExpression, SyntaxFactory.IdentifierName(local), node.Name)
+					.WithOperatorToken(node.OperatorToken).WithTriviaFrom(node)
+				: base.VisitMemberBindingExpression(node)!;
+
+		public override SyntaxNode VisitElementBindingExpression(ElementBindingExpressionSyntax node)
+			=> FindConditionalLocal(node) is { } local
+				? SyntaxFactory.ElementAccessExpression(SyntaxFactory.IdentifierName(local),
+					(BracketedArgumentListSyntax)Visit(node.ArgumentList)!).WithTriviaFrom(node)
+				: base.VisitElementBindingExpression(node)!;
+
+		string? FindConditionalLocal(ExpressionSyntax node)
+			=> ConditionalOwner(node) is { } owner && _conditionalReceivers?.TryGetValue(owner, out var local) == true ? local : null;
+
+		static ConditionalAccessExpressionSyntax? ConditionalOwner(ExpressionSyntax expression)
+		{
+			while (true)
+			{
+				switch (UnwrapBindBackGetter(expression))
+				{
+					case MemberAccessExpressionSyntax member: expression = member.Expression; continue;
+					case ElementAccessExpressionSyntax element: expression = element.Expression; continue;
+					case InvocationExpressionSyntax invocation: expression = invocation.Expression; continue;
+					case MemberBindingExpressionSyntax or ElementBindingExpressionSyntax:
+						for (SyntaxNode? current = expression; current is not null; current = current.Parent)
+							if (current.Parent is ConditionalAccessExpressionSyntax conditional && conditional.WhenNotNull == current)
+								return conditional;
+						return null;
+					default: return null;
+				}
+			}
+		}
+
+		public override SyntaxNode VisitSimpleLambdaExpression(SimpleLambdaExpressionSyntax node) => node;
+		public override SyntaxNode VisitParenthesizedLambdaExpression(ParenthesizedLambdaExpressionSyntax node) => node;
+		public override SyntaxNode VisitAnonymousMethodExpression(AnonymousMethodExpressionSyntax node) => node;
+		public override SyntaxNode VisitInvocationExpression(InvocationExpressionSyntax node)
+			=> node.Expression is IdentifierNameSyntax { Identifier.ValueText: "nameof" } ? node : base.VisitInvocationExpression(node)!;
+
+		ExpressionSyntax CheckReceiver(ExpressionSyntax original, ExpressionSyntax rewritten)
+		{
+			if (CanCheckReceiver(original)
+				&& (ConditionalOwner(original) is not { } owner || _conditionalReceivers?.ContainsKey(owner) == true))
+				return SyntaxFactory.ParseExpression(guard.CheckReceiver(rewritten.WithoutTrivia().ToFullString())).WithTriviaFrom(rewritten);
+			return rewritten;
+		}
+
+		bool CanCheckReceiver(ExpressionSyntax original)
+		{
+			if (UnwrapBindBackGetter(original) is IdentifierNameSyntax)
+				return false;
+
+			if (original.Parent is MemberAccessExpressionSyntax member && member.Parent is InvocationExpressionSyntax invocation
+				&& invocation.Expression == member
+				&& model?.GetSymbolInfo(invocation).Symbol is not IMethodSymbol { IsStatic: false, MethodKind: MethodKind.Ordinary or MethodKind.DelegateInvoke })
+				return false; // A reduced extension call passes the receiver as an argument.
+
+			if (model?.GetTypeInfo(original).Type is { TypeKind: not TypeKind.Error } receiverType)
+				return receiverType is { IsReferenceType: true, TypeKind: not TypeKind.Dynamic }
+					&& IsSourceRead(original);
+
+			const string prefix = "__source.";
+			var path = UnwrapBindBackGetter(original).ToString();
+			return path.StartsWith(prefix, StringComparison.Ordinal)
+				&& ResolveExpressionType(path.Substring(prefix.Length), dataType, context, compilation) is { IsReferenceType: true, TypeKind: not TypeKind.Dynamic };
+		}
+
+		static bool IsSourceRead(ExpressionSyntax expression) => UnwrapBindBackGetter(expression) switch
+		{
+			MemberAccessExpressionSyntax member => IsSourceRead(member.Expression),
+			ElementAccessExpressionSyntax element => IsSourceRead(element.Expression),
+			InvocationExpressionSyntax invocation => IsSourceRead(invocation.Expression),
+			ConditionalAccessExpressionSyntax conditional => IsSourceRead(conditional.Expression),
+			MemberBindingExpressionSyntax or ElementBindingExpressionSyntax => ConditionalOwner(expression) is { } conditional && IsSourceRead(conditional.Expression),
+			IdentifierNameSyntax { Identifier.ValueText: "__source" } => true,
+			_ => false,
+		};
 	}
 
 	/// <summary>
@@ -2362,7 +2549,7 @@ static class SetPropertyHelpers
 		/// For StructCopyWriteback: the chain of property names from root to terminal.
 		/// Each bool indicates whether that property is a value-type intermediate requiring writeback.
 		/// </summary>
-		public (string Name, bool IsStructIntermediate, bool IsConditional)[]? Chain { get; init; }
+		public (string Name, bool IsStructIntermediate, bool GuardReceiver)[]? Chain { get; init; }
 	}
 
 	/// <summary>
@@ -2379,7 +2566,7 @@ static class SetPropertyHelpers
 
 		// Walk the dot-separated property chain (also handle ?. null-conditional access)
 		var currentType = dataType;
-		var chain = new (string Name, bool IsStructIntermediate, bool IsConditional)[parts.Length];
+		var chain = new (string Name, bool IsStructIntermediate, bool GuardReceiver)[parts.Length];
 		bool hasStructIntermediate = false;
 		bool hasUnsettableStructIntermediate = false;
 		bool terminalWritable = false;
@@ -2391,19 +2578,20 @@ static class SetPropertyHelpers
 			if (!TryResolveChainMember(currentType, memberName, context, compilation, out var memberType, out var isWritable, out var isField))
 				return notWritable;
 
+			var guardReceiver = isConditional || (i > 0 && currentType is { IsReferenceType: true, TypeKind: not TypeKind.Dynamic });
 			currentType = memberType;
 
 			if (isField)
 			{
 				if (!isWritable)
 					return notWritable;
-				chain[i] = (MemberAccessor(memberName), false, isConditional); // Fields don't need writeback
+				chain[i] = (MemberAccessor(memberName), false, guardReceiver); // Fields don't need writeback
 				terminalWritable = true;
 			}
 			else
 			{
 				bool isStructIntermediate = i < parts.Length - 1 && currentType.IsValueType;
-				chain[i] = (MemberAccessor(memberName), isStructIntermediate, isConditional);
+				chain[i] = (MemberAccessor(memberName), isStructIntermediate, guardReceiver);
 
 				if (isStructIntermediate && !isWritable)
 					hasUnsettableStructIntermediate = true;
@@ -2432,7 +2620,7 @@ static class SetPropertyHelpers
 	/// For example, {Margin.Top} generates:
 	/// <c>(__source, __value) =&gt; { var __t0 = __source.Margin; __t0.Top = __value; __source.Margin = __t0; },</c>
 	/// </summary>
-	static void WriteStructCopyWritebackSetter(IndentedTextWriter writer, (string Name, bool IsStructIntermediate, bool IsConditional)[] chain)
+	static void WriteStructCopyWritebackSetter(IndentedTextWriter writer, (string Name, bool IsStructIntermediate, bool GuardReceiver)[] chain)
 	{
 		writer.Write("(__source, __value) => { ");
 
@@ -2443,8 +2631,8 @@ static class SetPropertyHelpers
 		// Process non-terminal parts
 		for (int i = 0; i < chain.Length - 1; i++)
 		{
-			var (name, isStruct, isConditional) = chain[i];
-			if (isConditional)
+			var (name, isStruct, guardReceiver) = chain[i];
+			if (guardReceiver)
 			{
 				var owner = $"__owner{i}";
 				writer.Write($"if ({currentAccessor} is not {{ }} {owner}) return; ");
@@ -2465,9 +2653,9 @@ static class SetPropertyHelpers
 
 		// Terminal assignment
 		var terminal = chain[chain.Length - 1];
-		if (terminal.IsConditional)
+		if (terminal.GuardReceiver)
 			writer.Write($"if ({currentAccessor} is not {{ }} __owner) return; ");
-		writer.Write($"{(terminal.IsConditional ? "__owner" : currentAccessor)}{terminal.Name} = __value; ");
+		writer.Write($"{(terminal.GuardReceiver ? "__owner" : currentAccessor)}{terminal.Name} = __value; ");
 
 		// Write back struct copies in reverse order
 		for (int i = structStack.Count - 1; i >= 0; i--)

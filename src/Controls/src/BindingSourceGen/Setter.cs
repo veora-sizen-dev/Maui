@@ -11,11 +11,22 @@ public sealed record Setter(
 		IEnumerable<IPathPart> path,
 		string sourceVariableName = "source",
 		string assignedValueExpression = "value")
+		=> From(path, sourceVariableName, assignedValueExpression, guardDereferences: false);
+
+	public static Setter From(
+		IEnumerable<IPathPart> path,
+		string sourceVariableName,
+		string assignedValueExpression,
+		bool guardDereferences,
+		MethodArgumentGuard? argumentGuard = null)
 	{
 		string accessAccumulator = sourceVariableName;
 		List<string> patternMatchingExpressions = new();
 		List<string> copyBackStatements = new();
 		bool skipNextConditionalAccess = false;
+
+		string Extend(string receiver, IPathPart part) => argumentGuard?.Extend(receiver, part)
+			?? AccessExpressionBuilder.ExtendExpression(receiver, part, sourceVariableName);
 
 		void AddPatternMatchingExpression(string pattern)
 		{
@@ -49,7 +60,7 @@ public sealed record Setter(
 				}
 
 				var copyBackTarget = accessAccumulator;
-				accessAccumulator = AccessExpressionBuilder.ExtendExpression(accessAccumulator, innerPart, sourceVariableName);
+				accessAccumulator = Extend(accessAccumulator, innerPart);
 
 				// A value-type member/indexer result accessed mid-path through a possibly-null receiver
 				// is an rvalue, so a following inline member/index assignment would fail with CS1612
@@ -65,17 +76,24 @@ public sealed record Setter(
 			else if (RequiresCopyBack(parts, i))
 			{
 				var copyBackTarget = accessAccumulator;
-				accessAccumulator = AccessExpressionBuilder.ExtendExpression(accessAccumulator, part, sourceVariableName);
+				accessAccumulator = Extend(accessAccumulator, part);
 				AddPatternMatchingExpression("{}");
 				copyBackStatements.Add(BuildAssignmentStatement(copyBackTarget, part, accessAccumulator));
 			}
 			else if (!isLastPart)
 			{
 				// For non-last parts, extend the expression using the getter path
-				accessAccumulator = AccessExpressionBuilder.ExtendExpression(accessAccumulator, part, sourceVariableName);
+				accessAccumulator = Extend(accessAccumulator, part);
 			}
 			// For the last part, we don't extend the expression here
 			// The assignment is handled by BuildAssignmentStatement
+
+			var valuePart = part is ConditionalAccess conditional ? conditional.Part : part;
+			if (guardDereferences && !isLastPart && valuePart is not Cast
+				&& parts[i + 1] is not (ConditionalAccess or Cast) && Getter.CanBeNull(valuePart))
+			{
+				AddPatternMatchingExpression("{}");
+			}
 		}
 
 		return new Setter(

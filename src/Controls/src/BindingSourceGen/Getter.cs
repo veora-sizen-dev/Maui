@@ -1,0 +1,208 @@
+namespace Microsoft.Maui.Controls.BindingSourceGen;
+
+/// <summary>
+/// The null checks that distinguish an unavailable typed binding path from an exception thrown by user code.
+/// </summary>
+/// <remarks>
+/// Check only after the caller's getter throws a <see cref="System.NullReferenceException"/>. This preserves the original
+/// evaluation order and number of reads when the getter succeeds. The checks don't read the final value, and a
+/// null-conditional access that short-circuits does not establish an unavailable path.
+/// </remarks>
+/// <param name="PatternMatchingExpressions">The patterns that read the objects of the path, which all have to match.</param>
+/// <param name="ReadPrefixLength">The number of parts at the start of the path that the patterns read.</param>
+public sealed record Getter(string[] PatternMatchingExpressions, int ReadPrefixLength)
+{
+	public static Getter From(BindingInvocationDescription binding)
+		// The binding only calls the getter with a source.
+		=> From(binding.Path.ToArray(), binding.SourceType is { IsValueType: false, IsNullable: true } ? "source!" : "source");
+
+	public static Getter From(IReadOnlyList<IPathPart> path, string sourceVariableName = "source")
+	{
+		var reader = new Reader(sourceVariableName);
+		reader.ReadPath(path);
+		return new Getter(reader.Patterns.ToArray(), reader.ReadPrefixLength);
+	}
+
+	// Rethrow into a filter after the lambda unwinds, so its finally blocks run first and a probe failure
+	// cannot replace the original exception.
+	public string ToLambdaBody(string valueExpression)
+		=> PatternMatchingExpressions.Length == 0
+			? $"({valueExpression}, true)"
+			: $$"""
+				{
+					try
+					{
+						return ({{valueExpression}}, true);
+					}
+					catch (global::System.NullReferenceException)
+					{
+						try
+						{
+							throw;
+						}
+						catch (global::System.NullReferenceException) when (!({{string.Join(" && ", PatternMatchingExpressions)}}))
+						{
+							return (default!, false);
+						}
+					}
+				}
+				""";
+
+	sealed class Reader(string sourceVariableName)
+	{
+		int _locals;
+
+		public List<string> Patterns { get; } = new();
+
+		public int ReadPrefixLength { get; private set; }
+
+		public void ReadPath(IReadOnlyList<IPathPart> path)
+			=> Check(sourceVariableName, path, Patterns, pathOffset: 0);
+
+		// Adds the patterns that check the objects that the lambda dereferences, from the part at index on. The lambda reads the
+		// final value. A null-conditional access is checked like the lambda evaluates it: when its receiver is null, the value of
+		// the path is null, and the rest of the path isn't evaluated.
+		// pathOffset is the index of the first part in the path of the binding, or null when the path is the path of an argument.
+		void Check(string expression, IReadOnlyList<IPathPart> path, List<string> patterns, int? pathOffset)
+		{
+			for (int i = 0; i < path.Count; i++)
+			{
+				var part = path[i];
+				var isLastPart = i == path.Count - 1;
+				if (part is ConditionalAccess { Part: var innerPart })
+				{
+					if (isLastPart && innerPart is not MethodCall { Arguments.Length: > 0 })
+						return;
+
+					var local = NewLocal();
+					var rest = new List<string>();
+					var restOfPath = new List<IPathPart> { innerPart };
+					restOfPath.AddRange(path.Skip(i + 1));
+					Check(local, restOfPath, rest, pathOffset + i);
+					if (rest.Count > 0)
+					{
+						patterns.Add($"({TrimNullForgiving(expression)} is not {{}} {local} || {string.Join(" && ", rest)})");
+						Read(pathOffset + i);
+					}
+
+					return;
+				}
+
+				if (isLastPart)
+				{
+					// The objects that the arguments of a final call dereference are checked before the lambda calls it.
+					if (part is MethodCall { Arguments.Length: > 0 } method)
+					{
+						CaptureCallReceiver(expression, patterns);
+						Read(pathOffset + i);
+						ReadArguments(method, patterns);
+					}
+
+					return;
+				}
+
+				expression = Extend(expression, part, patterns);
+
+				// The next part dereferences the value: a null object ends the path, like in a reflection binding.
+				if (path[i + 1] is not ConditionalAccess && CanBeNull(part))
+				{
+					var local = NewLocal();
+					patterns.Add($"{expression} is {{}} {local}");
+					expression = local;
+					Read(pathOffset + i + 1);
+				}
+			}
+		}
+
+		// Returns the value of the path of an argument of a call in the path, after the patterns that check the objects it dereferences.
+		string ReadValue(IReadOnlyList<IPathPart> path, List<string> patterns)
+		{
+			var expression = sourceVariableName;
+			for (int i = 0; i < path.Count; i++)
+			{
+				var part = path[i];
+				if (part is ConditionalAccess)
+				{
+					// Check dereferences only in the branch that evaluates them, then keep the lifted value
+					// (including null) as the enclosing method's argument.
+					Check(expression, path.Skip(i).ToArray(), patterns, pathOffset: null);
+					for (; i < path.Count; i++)
+						expression = AccessExpressionBuilder.ExtendExpression(TrimNullForgiving(expression), path[i], sourceVariableName);
+					return expression;
+				}
+
+				expression = Extend(expression, part, patterns);
+				if (i < path.Count - 1 && path[i + 1] is not ConditionalAccess && CanBeNull(part))
+				{
+					var local = NewLocal();
+					patterns.Add($"{expression} is {{}} {local}");
+					expression = local;
+				}
+			}
+
+			return expression;
+		}
+
+		string Extend(string expression, IPathPart part, List<string> patterns)
+		{
+			if (part is not MethodCall { Arguments.Length: > 0 } method)
+				return AccessExpressionBuilder.ExtendExpression(expression, part, sourceVariableName);
+
+			expression = CaptureCallReceiver(expression, patterns);
+			return $"{expression}.{method.MethodName}{method.TypeArguments}({string.Join(", ", ReadArguments(method, patterns))})";
+		}
+
+		string CaptureCallReceiver(string expression, List<string> patterns)
+		{
+			if (expression == sourceVariableName)
+				return expression;
+
+			var receiver = NewLocal();
+			patterns.Add($"({expression}) is var {receiver}");
+			return receiver;
+		}
+
+		string[] ReadArguments(MethodCall method, List<string> patterns)
+		{
+			var arguments = new string[method.Arguments.Length];
+			for (int i = 0; i < arguments.Length; i++)
+			{
+				var argument = method.Arguments[i];
+				if (argument.Constant is { } constant)
+				{
+					arguments[i] = $"({argument.ParameterType})({constant})";
+					continue;
+				}
+
+				var value = ReadValue(argument.Path.ToArray(), patterns);
+				var local = NewLocal();
+				// Finish this argument before inspecting any receivers in the next argument.
+				patterns.Add($"(({argument.ParameterType})({value})) is var {local}");
+				arguments[i] = local;
+			}
+			return arguments;
+		}
+
+		// The patterns read the parts of the path of the binding before this index, so they need their UnsafeAccessors.
+		void Read(int? length)
+		{
+			if (length > ReadPrefixLength)
+				ReadPrefixLength = length.Value;
+		}
+
+		string NewLocal() => $"p{_locals++}";
+
+		static string TrimNullForgiving(string expression)
+			=> expression.EndsWith("!", StringComparison.Ordinal) ? expression.Substring(0, expression.Length - 1) : expression;
+	}
+
+	// A nullable value type isn't matched: its members, such as Value and HasValue, are read on the nullable value.
+	internal static bool CanBeNull(IPathPart part) => part switch
+	{
+		Cast => true,
+		MemberAccess member => !(member.MemberType?.IsValueType ?? member.IsValueType),
+		IndexAccess index => !(index.ResultType?.IsValueType ?? index.IsValueType),
+		MethodCall method => !method.ResultType.IsValueType,
+		_ => false,
+	};
+}
