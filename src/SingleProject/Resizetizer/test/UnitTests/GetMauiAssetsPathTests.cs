@@ -1,4 +1,5 @@
-﻿using System.Collections.Generic;
+﻿using System;
+using System.Collections.Generic;
 using System.Runtime.InteropServices;
 using Microsoft.Build.Framework;
 using Microsoft.Build.Utilities;
@@ -98,6 +99,44 @@ namespace Microsoft.Maui.Resizetizer.Tests
 			var success = task.Execute();
 			Assert.True(success, $"{task.GetType()}.Execute() failed.");
 			Assert.Equal(output, task.Output[0].GetMetadata("TargetPath"));
+		}
+
+		[Theory]
+		[InlineData("data.txt")]
+		[InlineData("archive/data.txt")]
+		public void RepeatedAssetDoesNotWarn(string secondLink)
+		{
+			var first = new TaskItem("data.txt");
+			var second = new TaskItem("./data.txt");
+			second.SetMetadata("Link", secondLink);
+			var task = GetNewTask(null, first, second);
+			task.BuildEngine = this;
+
+			Assert.True(task.Execute());
+			Assert.Equal(2, task.Output.Length);
+			Assert.Empty(LogWarningEvents);
+		}
+
+		[Theory]
+		[InlineData("./shared.txt")]
+		[InlineData("folder/../Shared.txt")]
+		public void DistinctAssetsWithEquivalentWindowsPackagePathsWarnWithoutRewritingMetadata(string secondLink)
+		{
+			var first = new TaskItem("first.txt");
+			first.SetMetadata("Link", "Shared.txt");
+			var second = new TaskItem("second.txt");
+			second.SetMetadata("Link", secondLink);
+			var task = GetNewTask(null, first, second);
+			task.BuildEngine = this;
+			task.ItemMetadata = "TargetPath";
+
+			Assert.True(task.Execute());
+			Assert.Equal(secondLink.Replace("/", Sep, StringComparison.Ordinal), task.Output[1].GetMetadata("TargetPath"));
+			var warning = Assert.Single(LogWarningEvents);
+			Assert.Equal("MAUI1005", warning.Code);
+			Assert.Contains("Different MauiAsset sources map to package path 'Shared.txt'", warning.Message, StringComparison.Ordinal);
+			Assert.Contains("first.txt", warning.Message, StringComparison.Ordinal);
+			Assert.Contains("second.txt", warning.Message, StringComparison.Ordinal);
 		}
 
 		public static IEnumerable<object[]> UseProjectDirectoryData()

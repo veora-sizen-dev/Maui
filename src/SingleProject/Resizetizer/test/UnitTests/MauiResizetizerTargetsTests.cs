@@ -15,6 +15,32 @@ namespace Microsoft.Maui.Resizetizer.Tests
 		}
 
 		[Fact]
+		public void CheckMauiFontOutputsWarnsOnlyForSharedOutputNames()
+		{
+			var projectFile = Path.Combine(DestinationDirectory, "CheckFontOutputs.proj");
+			Directory.CreateDirectory(DestinationDirectory);
+
+			File.WriteAllText(projectFile,
+				$"""
+				<Project>
+				  <ItemGroup>
+				    <MauiFont Include="Fonts/Sample.ttf" />
+				    <MauiFont Include="Other/Sample.ttf" />
+				    <MauiFont Include="Fonts/Unique.ttf" />
+				    <MauiFont Include="./Fonts/Unique.ttf" />
+				  </ItemGroup>
+				  <Import Project="{GetTargetFile()}" />
+				  <Target Name="Validate" DependsOnTargets="_CheckMauiFontOutputs" />
+				</Project>
+				""");
+
+			var output = RunDotnetMSBuild(projectFile);
+
+			Assert.Contains("warning MAUI1004: Different MauiFont sources map to output 'Sample.ttf'", output, StringComparison.Ordinal);
+			Assert.DoesNotContain("map to output 'Unique.ttf'", output, StringComparison.Ordinal);
+		}
+
+		[Fact]
 		public void ProcessMauiSplashScreensSelectsFirstSplashForThemedAppleMetadata()
 		{
 			var targetFile = GetTargetFile();
