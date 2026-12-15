@@ -19,6 +19,7 @@ namespace Microsoft.Maui.Platform
 	public class MauiHybridWebViewClient : WebViewClient
 	{
 		private readonly WeakReference<HybridWebViewHandler?> _handler;
+		volatile string? _documentUrl;
 
 		public MauiHybridWebViewClient(HybridWebViewHandler handler)
 		{
@@ -30,6 +31,8 @@ namespace Microsoft.Maui.Platform
 		// OnPageStarted — calls Reset() to clear stale scroll state.
 		public override void OnPageStarted(AWebView? view, string? url, Bitmap? favicon)
 		{
+			_documentUrl = url;
+			Handler?.ResetBinaryInvocation();
 			RefreshViewWebViewScrollCapture.Reset(view);
 			base.OnPageStarted(view, url, favicon);
 		}
@@ -59,7 +62,8 @@ namespace Microsoft.Maui.Platform
 		{
 			var url = request?.Url?.ToString();
 
-			var logger = Handler?.MauiContext?.CreateLogger<MauiHybridWebViewClient>();
+			var handler = Handler;
+			var logger = handler?.MauiContext?.CreateLogger<MauiHybridWebViewClient>();
 
 			logger?.LogDebug("Intercepting request for {Url}.", url);
 
@@ -77,7 +81,7 @@ namespace Microsoft.Maui.Platform
 					// A framework-internal request must be handled by the framework. If it
 					// cannot be resolved, fail fast with a 400 rather than forwarding it to the
 					// app handler.
-					return GetResponse(url, request, logger)
+					return GetResponse(handler, url, request, logger)
 						?? new WebResourceResponse(null, "UTF-8", 400, "Bad Request", null, new MemoryStream());
 				}
 
@@ -88,14 +92,14 @@ namespace Microsoft.Maui.Platform
 				//    .NET dispatch (Handler.MessageReceived in GetResponse) is exception-isolated,
 				//    because it runs under a JNI stack where an unhandled throw crashes the
 				//    native WebView thread.
-				var response = WebRequestInterceptingWebView.TryInterceptResponseStream(Handler, view, request, url, logger);
+				var response = WebRequestInterceptingWebView.TryInterceptResponseStream(handler, view, request, url, logger);
 				if (response is not null)
 				{
 					return response;
 				}
 
 				// 3. Check if the request is for a local resource
-				response = GetResponse(url, request, logger);
+				response = GetResponse(handler, url, request, logger);
 				if (response is not null)
 				{
 					return response;
@@ -145,6 +149,9 @@ namespace Microsoft.Maui.Platform
 				return true;
 			}
 
+			if (relativePath == HybridWebViewHandler.InvokeDotNetBinaryPath)
+				return true;
+
 			if (relativePath == HybridWebViewHandler.InvokeDotNetPath ||
 				relativePath == HybridWebViewHandler.SendMessagePath)
 			{
@@ -154,9 +161,9 @@ namespace Microsoft.Maui.Platform
 			return false;
 		}
 
-		private WebResourceResponse? GetResponse(string fullUrl, IWebResourceRequest request, ILogger? logger)
+		private WebResourceResponse? GetResponse(HybridWebViewHandler? handler, string fullUrl, IWebResourceRequest request, ILogger? logger)
 		{
-			if (Handler is null || Handler is IViewHandler ivh && ivh.VirtualView is null)
+			if (handler is null || ((IViewHandler)handler).VirtualView is not IHybridWebView virtualView)
 			{
 				return null;
 			}
@@ -176,13 +183,27 @@ namespace Microsoft.Maui.Platform
 			}
 
 			// 1.a. Try the special "_framework/hybridwebview.js" path
+			if (relativePath == HybridWebViewHandler.InvokeDotNetBinaryPath)
+			{
+				var session = handler.BinaryDocumentSession;
+				var cancellation = new System.Threading.CancellationTokenSource();
+				var bytesTask = handler.InvokeDotNetBinaryAsync(request.RequestHeaders, request.Method,
+					!request.IsForMainFrame && HybridWebViewHandler.IsBinaryAppDocument(_documentUrl),
+					fragmented: true, cancellationToken: cancellation.Token);
+				var stream = new HybridWebViewBinaryResponseStream(bytesTask, cancellation,
+					() => handler.BinaryDocumentSession == session);
+				return new WebResourceResponse("application/octet-stream", null, 200, "OK",
+					new Dictionary<string, string> { ["Cache-Control"] = "no-store" }, stream);
+			}
+
 			if (relativePath == HybridWebViewHandler.HybridWebViewDotJsPath)
 			{
 				logger?.LogDebug("Request for {Url} will return the hybrid web view script.", fullUrl);
-				var jsStream = HybridWebViewHandler.GetEmbeddedStream(HybridWebViewHandler.HybridWebViewDotJsPath);
+				var jsStream = handler.GetHybridScriptStream();
 				if (jsStream is not null)
 				{
-					return new WebResourceResponse("application/json", "UTF-8", 200, "OK", GetHeaders("application/json"), jsStream);
+					return new WebResourceResponse("application/javascript", "UTF-8", 200, "OK",
+						new Dictionary<string, string> { ["Cache-Control"] = "no-store" }, jsStream);
 				}
 			}
 
@@ -196,7 +217,7 @@ namespace Microsoft.Maui.Platform
 					return error;
 				}
 
-				var contentBytesTask = Handler.InvokeDotNetAsync(stringBody: requestBody);
+				var contentBytesTask = handler.InvokeDotNetAsync(stringBody: requestBody);
 				var responseStream = new AsyncStream(contentBytesTask, logger);
 				return new WebResourceResponse("application/json", "UTF-8", 200, "OK", GetHeaders("application/json"), responseStream);
 			}
@@ -216,7 +237,7 @@ namespace Microsoft.Maui.Platform
 				// to propagate rather than be swallowed, matching how MAUI treats event handlers such
 				// as Button.Click. Developers who want to handle these exceptions can catch them in
 				// their own handler.
-				Handler.MessageReceived(messageBody);
+				handler.MessageReceived(messageBody);
 
 				return new WebResourceResponse(null, "UTF-8", 204, "No Content", null, new MemoryStream());
 			}
@@ -225,7 +246,7 @@ namespace Microsoft.Maui.Platform
 			string? contentType;
 			if (string.IsNullOrEmpty(relativePath))
 			{
-				relativePath = Handler.VirtualView.DefaultFile;
+				relativePath = virtualView.DefaultFile;
 				contentType = "text/html";
 			}
 			else
@@ -237,8 +258,8 @@ namespace Microsoft.Maui.Platform
 				}
 			}
 
-			var assetPath = FileSystemUtils.Combine(Handler.VirtualView.HybridRoot!, relativePath!);
-			var contentStream = assetPath is not null ? PlatformOpenAppPackageFile(assetPath) : null;
+			var assetPath = FileSystemUtils.Combine(virtualView.HybridRoot!, relativePath!);
+			var contentStream = assetPath is not null ? PlatformOpenAppPackageFile(handler, assetPath) : null;
 
 			if (contentStream is not null)
 			{
@@ -289,18 +310,13 @@ namespace Microsoft.Maui.Platform
 			return true;
 		}
 
-		private Stream? PlatformOpenAppPackageFile(string filename)
+		private static Stream? PlatformOpenAppPackageFile(HybridWebViewHandler handler, string filename)
 		{
-			if (Handler is null)
-			{
-				return null;
-			}
-
 			filename = FileSystemUtils.NormalizePath(filename);
 
 			try
 			{
-				return Handler.Context.Assets?.Open(filename);
+				return handler.MauiContext?.Context?.Assets?.Open(filename);
 			}
 			catch (Java.IO.FileNotFoundException)
 			{
@@ -325,6 +341,8 @@ namespace Microsoft.Maui.Platform
 
 		internal void Disconnect()
 		{
+			_documentUrl = null;
+			Handler?.ResetBinaryInvocation(disconnected: true);
 			_handler.SetTarget(null);
 		}
 	}

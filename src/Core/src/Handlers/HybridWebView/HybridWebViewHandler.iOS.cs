@@ -1,11 +1,14 @@
 using System;
+using System.Collections.Generic;
 using System.Globalization;
 using System.IO;
 using System.Runtime.Versioning;
+using System.Threading;
 using System.Threading.Tasks;
 using System.Web;
 using Foundation;
 using Microsoft.Extensions.Logging;
+using Microsoft.Maui.Platform;
 using Microsoft.Maui.Storage;
 using UIKit;
 using WebKit;
@@ -16,6 +19,8 @@ namespace Microsoft.Maui.Handlers
 	public partial class HybridWebViewHandler : ViewHandler<IHybridWebView, WKWebView>
 	{
 		private const string ScriptMessageHandlerName = "webwindowinterop";
+		SchemeHandler? _schemeHandler;
+		IDisposable? _binaryLoadingObserver;
 
 		protected override WKWebView CreatePlatformView()
 		{
@@ -40,7 +45,8 @@ namespace Microsoft.Maui.Handlers
 			config.UserContentController.AddScriptMessageHandler(new WebViewScriptMessageHandler(this), ScriptMessageHandlerName);
 
 			// iOS WKWebView doesn't allow handling 'http'/'https' schemes, so we use the fake 'app' scheme
-			config.SetUrlSchemeHandler(new SchemeHandler(this), urlScheme: "app");
+			_schemeHandler = new SchemeHandler(this);
+			config.SetUrlSchemeHandler(_schemeHandler, urlScheme: "app");
 
 			// Invoke the WebViewInitializing event to allow custom configuration of the web view
 			var initializingArgs = new WebViewInitializationStartedEventArgs(config);
@@ -114,6 +120,7 @@ namespace Microsoft.Maui.Handlers
 		protected override void ConnectHandler(WKWebView platformView)
 		{
 			base.ConnectHandler(platformView);
+			ConfigureBinaryNavigationObserver();
 
 			using var nsUrl = new NSUrl(new Uri(AppOriginUri, "/").ToString());
 			using var request = new NSUrlRequest(nsUrl);
@@ -121,8 +128,33 @@ namespace Microsoft.Maui.Handlers
 			platformView.LoadRequest(request);
 		}
 
+		void ConfigureBinaryNavigationObserver()
+		{
+			if ((VirtualView as IHybridWebViewBinary)?.BinaryInvoker is null)
+			{
+				_binaryLoadingObserver?.Dispose();
+				_binaryLoadingObserver = null;
+				return;
+			}
+			if (_binaryLoadingObserver is not null || PlatformView is not { } platformView)
+				return;
+			_binaryLoadingObserver = KeyValueObservation.ObserveLoading(platformView, () =>
+			{
+				if (platformView.IsLoading)
+				{
+					ResetBinaryInvocation();
+					_schemeHandler?.StopAll();
+				}
+			});
+		}
+
 		protected override void DisconnectHandler(WKWebView platformView)
 		{
+			_binaryLoadingObserver?.Dispose();
+			_binaryLoadingObserver = null;
+			ResetBinaryInvocation(disconnected: true);
+			_schemeHandler?.StopAll();
+			_schemeHandler = null;
 			platformView.Configuration.UserContentController.RemoveScriptMessageHandler(ScriptMessageHandlerName);
 
 			base.DisconnectHandler(platformView);
@@ -150,6 +182,10 @@ namespace Microsoft.Maui.Handlers
 		private class SchemeHandler : NSObject, IWKUrlSchemeHandler
 		{
 			private readonly WeakReference<HybridWebViewHandler?> _webViewHandler;
+			// Pending managed responses own their lifetime. Native interceptors can complete
+			// directly without notifying us, so sweep their unowned entries as the table grows.
+			readonly Dictionary<nint, WeakReference<WebViewRequestLifetime>> _requests = new();
+			int _pruneRequestsAt = 32;
 
 			public SchemeHandler(HybridWebViewHandler webViewHandler)
 			{
@@ -177,57 +213,95 @@ namespace Microsoft.Maui.Handlers
 				}
 
 				var logger = Handler.MauiContext?.CreateLogger<HybridWebViewHandler>();
-
-				logger?.LogDebug("Intercepting request for {Url}.", url);
-
-				// 1. First check if the app wants to modify or override the request.
-				if (WebRequestInterceptingWebView.TryInterceptResponseStream(Handler, webView, urlSchemeTask, url, logger))
+				var taskHandle = urlSchemeTask.Handle;
+				var cancellation = IsBinaryRequest(new Uri(url)) ? new CancellationTokenSource() : null;
+				var lifetime = new WebViewRequestLifetime(
+					callback => webView.InvokeOnMainThread(callback),
+					() =>
+					{
+						_requests.Remove(taskHandle);
+						try
+						{ cancellation?.Cancel(); }
+						catch (AggregateException exception)
+						{
+							logger?.LogError(exception, "A binary scheme request cancellation callback failed.");
+						}
+						cancellation?.Dispose();
+					});
+				if (_requests.Count >= _pruneRequestsAt)
 				{
-					return;
+					foreach (var pair in _requests)
+						if (!pair.Value.TryGetTarget(out _))
+							_requests.Remove(pair.Key);
+					_pruneRequestsAt = Math.Max(32, _requests.Count * 2);
 				}
+				if (_requests.TryGetValue(taskHandle, out var previous) && previous.TryGetTarget(out var oldLifetime))
+					oldLifetime.Stop();
+				_requests[taskHandle] = new(lifetime);
 
-				// 2. If this is an app request, then assume the request is for a local resource.
-				if (new Uri(url) is Uri uri && AppOriginUri.IsBaseOf(uri))
+				try
 				{
-					logger?.LogDebug("Request for {Url} will be handled by .NET MAUI.", url);
+					logger?.LogDebug("Intercepting request for {Url}.", url);
 
-					// 2.a. Check if the request is for a local resource
-					var (bytes, contentType, statusCode) = await GetResponseBytesAsync(url, urlSchemeTask.Request, logger);
-
-					// 2.b. Return the response header
-					using var dic = new NSMutableDictionary<NSString, NSString>();
-					if (contentType is not null)
+					// 1. First check if the app wants to modify or override the request.
+					if (!IsBinaryRequest(new Uri(url)) &&
+						WebRequestInterceptingWebView.TryInterceptResponseStream(Handler, webView, urlSchemeTask, url, logger, lifetime))
 					{
-						dic[(NSString)"Content-Type"] = (NSString)contentType;
-					}
-					if (bytes?.Length > 0)
-					{
-						// Disable local caching which would otherwise prevent user scripts from executing correctly.
-						dic[(NSString)"Cache-Control"] = (NSString)"no-cache, max-age=0, must-revalidate, no-store";
-						dic[(NSString)"Content-Length"] = (NSString)bytes.Length.ToString(CultureInfo.InvariantCulture);
+						return;
 					}
 
-					using var response = new NSHttpUrlResponse(urlSchemeTask.Request.Url, statusCode, "HTTP/1.1", dic);
-					urlSchemeTask.DidReceiveResponse(response);
-
-					// 2.c. Return the body
-					if (bytes?.Length > 0)
+					// 2. If this is an app request, then assume the request is for a local resource.
+					if (new Uri(url) is Uri uri && AppOriginUri.IsBaseOf(uri))
 					{
-						urlSchemeTask.DidReceiveData(bytes);
+						logger?.LogDebug("Request for {Url} will be handled by .NET MAUI.", url);
+
+						// 2.a. Check if the request is for a local resource
+						var (bytes, contentType, statusCode) = await GetResponseBytesAsync(url, urlSchemeTask.Request, logger, cancellation?.Token ?? default);
+						using var responseBytes = bytes;
+
+						// 2.b. Return the response header
+						using var dic = new NSMutableDictionary<NSString, NSString>();
+						if (contentType is not null)
+						{
+							dic[(NSString)"Content-Type"] = (NSString)contentType;
+						}
+						if (bytes?.Length > 0)
+						{
+							// Disable local caching which would otherwise prevent user scripts from executing correctly.
+							dic[(NSString)"Cache-Control"] = (NSString)"no-cache, max-age=0, must-revalidate, no-store";
+							dic[(NSString)"Content-Length"] = (NSString)bytes.Length.ToString(CultureInfo.InvariantCulture);
+						}
+
+						using var response = new NSHttpUrlResponse(urlSchemeTask.Request.Url, statusCode, "HTTP/1.1", dic);
+						lifetime.Invoke(() => urlSchemeTask.DidReceiveResponse(response));
+
+						// 2.c. Return the body
+						if (bytes?.Length > 0)
+						{
+							lifetime.Invoke(() => urlSchemeTask.DidReceiveData(bytes));
+						}
+
+						// 2.d. Finish the task
+						lifetime.Invoke(urlSchemeTask.DidFinish, complete: true);
 					}
 
-					// 2.d. Finish the task
-					urlSchemeTask.DidFinish();
+					// 3. If the request is not handled by the app nor is it a local source, then we let the WKWebView
+					//    handle the request as it would normally do. This means that it will try to load the resource
+					//    from the internet or from the local cache.
+
+					logger?.LogDebug("Request for {Url} was not handled.", url);
+					lifetime.Stop();
 				}
-
-				// 3. If the request is not handled by the app nor is it a local source, then we let the WKWebView
-				//    handle the request as it would normally do. This means that it will try to load the resource
-				//    from the internet or from the local cache.
-
-				logger?.LogDebug("Request for {Url} was not handled.", url);
+				catch (Exception exception)
+				{
+					logger?.LogError(exception, "Failed to complete request for {Url}.", url);
+					using var domain = new NSString("NSURLErrorDomain");
+					using var error = new NSError(domain, -1);
+					lifetime.Invoke(() => urlSchemeTask.DidFailWithError(error), complete: true);
+				}
 			}
 
-			private async Task<(NSData? ResponseBytes, string? ContentType, int StatusCode)> GetResponseBytesAsync(string url, NSUrlRequest request, ILogger? logger)
+			private async Task<(NSData? ResponseBytes, string? ContentType, int StatusCode)> GetResponseBytesAsync(string url, NSUrlRequest request, ILogger? logger, CancellationToken cancellationToken)
 			{
 				if (Handler is null)
 				{
@@ -248,10 +322,30 @@ namespace Microsoft.Maui.Handlers
 					var bundleRootDir = Path.Combine(NSBundle.MainBundle.ResourcePath!, Handler.VirtualView.HybridRoot!);
 
 					// 1.a. Try the special "_framework/hybridwebview.js" path
+					if (relativePath == InvokeDotNetBinaryPath)
+					{
+						var headers = new List<KeyValuePair<string, string>>();
+						if (request.Headers is { } nativeHeaders)
+							foreach (var header in nativeHeaders)
+								headers.Add(new KeyValuePair<string, string>(header.Key.ToString() ?? "", header.Value.ToString() ?? ""));
+						// Empty NSData has a null pointer and cannot be exposed through AsStream.
+						using var body = request.Body switch
+						{
+							{ Length: 0 } => Stream.Null,
+							{ } data => data.AsStream(),
+							_ => request.BodyStream is { } input ? new AppleBinaryBodyStream(input) : null
+						};
+						var bytes = await Handler.InvokeDotNetBinaryAsync(headers, request.HttpMethod,
+							IsBinaryAppDocument(request.MainDocumentURL?.AbsoluteString) &&
+							IsBinaryAppDocument(Handler.PlatformView?.Url?.AbsoluteString),
+							fragmented: false, body, cancellationToken);
+						return (NSData.FromArray(bytes), "application/octet-stream", 200);
+					}
+
 					if (relativePath == HybridWebViewDotJsPath)
 					{
 						logger?.LogDebug("Request for {Url} will return the hybrid web view script.", url);
-						var jsStream = GetEmbeddedStream(HybridWebViewDotJsPath);
+						using var jsStream = Handler.GetHybridScriptStream();
 						if (jsStream is not null)
 						{
 							return (NSData.FromStream(jsStream), ContentType: "application/javascript", StatusCode: 200);
@@ -337,6 +431,54 @@ namespace Microsoft.Maui.Handlers
 			[Export("webView:stopURLSchemeTask:")]
 			public void StopUrlSchemeTask(WKWebView webView, IWKUrlSchemeTask urlSchemeTask)
 			{
+				if (_requests.Remove(urlSchemeTask.Handle, out var reference) && reference.TryGetTarget(out var lifetime))
+					lifetime.Stop();
+			}
+
+			internal void StopAll()
+			{
+				var requests = new List<WebViewRequestLifetime>();
+				foreach (var reference in _requests.Values)
+					if (reference.TryGetTarget(out var lifetime))
+						requests.Add(lifetime);
+				_requests.Clear();
+				foreach (var lifetime in requests)
+					lifetime.Stop();
+			}
+
+			sealed class AppleBinaryBodyStream : Stream
+			{
+				readonly NSInputStream _input;
+				internal AppleBinaryBodyStream(NSInputStream input)
+				{
+					_input = input;
+					_input.Open();
+				}
+
+				public override int Read(byte[] buffer, int offset, int count)
+				{
+					var read = _input.Read(buffer, offset, (nuint)count);
+					if (read < 0)
+						throw new IOException("Could not read binary request body.");
+					return checked((int)read);
+				}
+
+				protected override void Dispose(bool disposing)
+				{
+					if (disposing)
+						_input.Close();
+					base.Dispose(disposing);
+				}
+
+				public override bool CanRead => true;
+				public override bool CanSeek => false;
+				public override bool CanWrite => false;
+				public override long Length => throw new NotSupportedException();
+				public override long Position { get => throw new NotSupportedException(); set => throw new NotSupportedException(); }
+				public override void Flush() => throw new NotSupportedException();
+				public override long Seek(long offset, SeekOrigin origin) => throw new NotSupportedException();
+				public override void SetLength(long value) => throw new NotSupportedException();
+				public override void Write(byte[] buffer, int offset, int count) => throw new NotSupportedException();
 			}
 		}
 	}

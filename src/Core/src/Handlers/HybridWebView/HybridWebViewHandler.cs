@@ -71,10 +71,23 @@ namespace Microsoft.Maui.Handlers
 
 		public static IPropertyMapper<IHybridWebView, IHybridWebViewHandler> Mapper = new PropertyMapper<IHybridWebView, IHybridWebViewHandler>(ViewHandler.ViewMapper)
 		{
+			[nameof(IHybridWebViewBinary.BinaryInvoker)] = MapBinaryInvoker,
 #if WINDOWS || IOS || MACCATALYST
 			[nameof(IView.FlowDirection)] = MapFlowDirection,
 #endif
 		};
+
+		/// <summary>Invalidates binary invocations when the optional invoker configuration changes.</summary>
+		public static void MapBinaryInvoker(IHybridWebViewHandler handler, IHybridWebView view)
+		{
+			if (handler is HybridWebViewHandler hybridHandler)
+			{
+				hybridHandler.ResetBinaryInvocation(onlyIfInvokerChanged: true);
+#if IOS || MACCATALYST
+				hybridHandler.ConfigureBinaryNavigationObserver();
+#endif
+			}
+		}
 
 		public static CommandMapper<IHybridWebView, IHybridWebViewHandler> CommandMapper = new(ViewCommandMapper)
 		{
@@ -167,7 +180,7 @@ namespace Microsoft.Maui.Handlers
 				case "__RawMessage":
 					// Payload is URL-encoded in JS (HybridWebView.ts sendRawMessage) so it survives
 					// transports that restrict the byte set (Android fetch header forbids CR/LF/NUL).
-					VirtualView?.RawMessageReceived(Uri.UnescapeDataString(messageContent));
+					(((IViewHandler)this).VirtualView as IHybridWebView)?.RawMessageReceived(Uri.UnescapeDataString(messageContent));
 					break;
 				default:
 					throw new ArgumentException($"The message type '{messageType}' is not recognized.", nameof(rawMessage));
@@ -265,6 +278,8 @@ namespace Microsoft.Maui.Handlers
 		[JsonSerializable(typeof(JSInvokeMethodData))]
 		[JsonSerializable(typeof(JSInvokeError))]
 		[JsonSerializable(typeof(DotNetInvokeResult))]
+		[JsonSerializable(typeof(BinaryBeginData))]
+		[JsonSerializable(typeof(BinaryError))]
 		private partial class HybridWebViewHandlerJsonContext : JsonSerializerContext
 		{
 		}
@@ -459,7 +474,12 @@ namespace Microsoft.Maui.Handlers
 				// Is this from a local script
 				var urlValue = value?.TrimEnd('/');
 				hasExpectedOrigin = hasExpectedOrigin || IsExpectedHeader((name, urlValue), ("Origin", expectedOrigin));
-				hasExpectedReferer = hasExpectedReferer || IsExpectedHeader((name, urlValue), ("Referer", expectedOrigin));
+				hasExpectedReferer = hasExpectedReferer ||
+					(string.Equals(name, "Referer", StringComparison.OrdinalIgnoreCase) &&
+					Uri.TryCreate(value, UriKind.Absolute, out var referer) && referer.UserInfo.Length == 0 &&
+					string.Equals(referer.Scheme, AppOriginUri.Scheme, StringComparison.OrdinalIgnoreCase) &&
+					string.Equals(referer.Host, AppOriginUri.Host, StringComparison.OrdinalIgnoreCase) &&
+					referer.Port == AppOriginUri.Port);
 
 				if (hasExpectedToken && (hasExpectedOrigin || hasExpectedReferer))
 					return true;

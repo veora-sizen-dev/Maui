@@ -48,10 +48,7 @@ namespace Microsoft.Maui.Controls
 			_systemResources = new Lazy<IResourceDictionary?>(() =>
 			{
 				var systemResources = DependencyService.Get<ISystemResourcesProvider>()?.GetSystemResources();
-				if (systemResources is not null)
-				{
-					systemResources.ValuesChanged += OnParentResourcesChanged;
-				}
+				systemResources?.ValuesChanged += OnParentResourcesChanged;
 				return systemResources;
 			});
 #pragma warning restore CS0612 // Type or member is obsolete
@@ -198,7 +195,9 @@ namespace Microsoft.Maui.Controls
 		/// </summary>
 		public AppTheme UserAppTheme
 		{
+			[Microsoft.Maui.Interop.HybridAction("application.userAppTheme", MainThread = true)]
 			get => _userAppTheme;
+			[Microsoft.Maui.Interop.HybridAction("application.setUserAppTheme", MainThread = true)]
 			set
 			{
 				if (_userAppTheme == value)
@@ -227,10 +226,13 @@ namespace Microsoft.Maui.Controls
 		/// <summary>
 		/// Gets the current theme, returning <see cref="UserAppTheme"/> if set, otherwise <see cref="PlatformAppTheme"/>.
 		/// </summary>
-		public AppTheme RequestedTheme =>
-			UserAppTheme != AppTheme.Unspecified
+		public AppTheme RequestedTheme
+		{
+			[Microsoft.Maui.Interop.HybridAction("application.requestedTheme", MainThread = true)]
+			get => UserAppTheme != AppTheme.Unspecified
 				? UserAppTheme
 				: PlatformAppTheme;
+		}
 
 		static Color? _accentColor;
 		public static Color? AccentColor
@@ -263,6 +265,7 @@ namespace Microsoft.Maui.Controls
 #endif
 		}
 
+		[Microsoft.Maui.Interop.HybridEvent("application.themeChanged")]
 		public event EventHandler<AppThemeChangedEventArgs> RequestedThemeChanged
 		{
 			add => _weakEventManager.AddEventHandler(value);
