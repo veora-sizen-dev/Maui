@@ -1,5 +1,6 @@
 ﻿#nullable disable
 using System;
+using System.Collections.Generic;
 using Android.Content;
 using Android.Widget;
 using AndroidX.RecyclerView.Widget;
@@ -20,11 +21,34 @@ namespace Microsoft.Maui.Controls.Handlers.Items
 	{
 		protected readonly TItemsView ItemsView;
 		readonly Func<View, Context, ItemContentView> _createItemContentView;
+		ObservableGroupedSource _createdGroupedSource;
+		List<ObservableGroupedSource> _additionalCreatedGroupedSources;
+		List<WeakReference<ObservableGroupedSource>> _replacementGroupedSources;
+		TItemsViewSource _groupedSourceWrapper;
+		bool _creatingItemsSource;
+		GroupCountObserver _groupCountObserver;
+		GroupNotificationTail _groupNotificationTail;
+		RecyclerView.AdapterDataObserver _firstGroupNotificationObserver;
+		RecyclerView.AdapterDataObserver _observerBelowGroupNotificationTail;
+		bool _atLastGroupNotificationObserver;
+		bool _lastGroupNotificationObserverRemoved;
+		List<GroupCountObserver> _retiredGroupCountObservers;
+		int _attachedRecyclerViews;
+		bool _hasAttachedToRecyclerView;
+		HashSet<RecyclerView.AdapterDataObserver> _otherAdapterObservers;
+		bool _otherObserverRemoved;
+		bool _synchronousGroupDetachment;
+		bool _synchronousSubclassDetachment;
+		bool _assumeNoReentrantGroupDetachment;
+		int _groupNotificationDepth;
+		bool _groupNotificationCleanupScheduled;
+		bool _allowCleanupAfterDetachedObserverRemoval;
 		protected internal TItemsViewSource ItemsSource;
 
 		IItemsViewSource IItemsViewAdapter.ItemsSource => ItemsSource;
 
 		bool _disposed;
+		bool GroupNotificationPending => _groupNotificationDepth != 0 || _atLastGroupNotificationObserver;
 		bool _usingItemTemplate = false;
 		DataTemplateSelector _itemTemplateSelector = null;
 
@@ -37,7 +61,23 @@ namespace Microsoft.Maui.Controls.Handlers.Items
 			ItemsView.PropertyChanged += ItemsViewPropertyChanged;
 
 			_createItemContentView = createItemContentView;
-			ItemsSource = CreateItemsSource();
+			_creatingItemsSource = true;
+			try
+			{
+				ItemsSource = CreateItemsSource();
+			}
+			finally
+			{
+				_creatingItemsSource = false;
+			}
+
+			if (ItemsSource is not ObservableGroupedSource)
+				_createdGroupedSource = FindWrappedGroupedSource();
+			else
+				_createdGroupedSource = null;
+			_additionalCreatedGroupedSources = null;
+
+			_groupedSourceWrapper = ItemsSource;
 
 			if (_createItemContentView == null)
 			{
@@ -48,6 +88,337 @@ namespace Microsoft.Maui.Controls.Handlers.Items
 		protected virtual TItemsViewSource CreateItemsSource()
 		{
 			return (TItemsViewSource)ItemsSourceFactory.Create(ItemsView, this);
+		}
+
+		private protected void RecordCreatedGroupedSource(IGroupableItemsViewSource source)
+		{
+			// The initial override may wrap the built-in source or dispose it in favor of its own.
+			if (source is not ObservableGroupedSource grouped)
+				return;
+
+			if (!_creatingItemsSource)
+			{
+				if (!_disposed && (_createdGroupedSource != null || _groupedSourceWrapper is ObservableGroupedSource))
+				{
+					var replacements = _replacementGroupedSources ??= new();
+					for (int i = replacements.Count - 1; i >= 0; i--)
+					{
+						if (!replacements[i].TryGetTarget(out var candidate) || candidate.IsDisposed)
+							replacements.RemoveAt(i);
+					}
+					replacements.Add(new(grouped));
+				}
+				return;
+			}
+
+			if (_createdGroupedSource is not { IsDisposed: false })
+				_createdGroupedSource = grouped;
+			else
+				(_additionalCreatedGroupedSources ??= new()).Add(grouped);
+		}
+
+		ObservableGroupedSource FindWrappedGroupedSource()
+		{
+			var survivor = _createdGroupedSource is { IsDisposed: false } ? _createdGroupedSource : null;
+			if (_additionalCreatedGroupedSources is { } candidates)
+			{
+				foreach (var candidate in candidates)
+				{
+					if (candidate.IsDisposed)
+						continue;
+					if (survivor != null)
+						return null;
+					survivor = candidate;
+				}
+			}
+			return survivor;
+		}
+
+		ObservableGroupedSource GroupedSource
+		{
+			get
+			{
+				if (!ReferenceEquals(ItemsSource, _groupedSourceWrapper))
+				{
+					var previous = _groupedSourceWrapper as ObservableGroupedSource ?? _createdGroupedSource;
+					var previousDisposed = _createdGroupedSource is { IsDisposed: true }
+						|| _groupedSourceWrapper is ObservableGroupedSource { IsDisposed: true };
+					_groupedSourceWrapper = ItemsSource;
+					_createdGroupedSource = null;
+					if (previous is { IsDisposed: false }
+						&& ItemsSource is IGroupableItemsViewSource wrapper && ItemsSource is not ObservableGroupedSource
+						&& previous.IsForwardedBy(wrapper))
+						_createdGroupedSource = previous;
+					// A subclass can create a forwarding replacement before disposing the previous source.
+					if (previousDisposed && ItemsSource is not null and not ObservableGroupedSource
+						&& _replacementGroupedSources is { } replacements)
+					{
+						foreach (var replacement in replacements)
+						{
+							if (!replacement.TryGetTarget(out var candidate) || candidate.IsDisposed)
+								continue;
+							if (_createdGroupedSource != null)
+							{
+								_createdGroupedSource = null;
+								break;
+							}
+							_createdGroupedSource = candidate;
+						}
+					}
+					_replacementGroupedSources = null;
+				}
+
+				return ItemsSource is ObservableGroupedSource { IsDisposed: false } grouped ? grouped
+					: _createdGroupedSource is { IsDisposed: false } created ? created : null;
+			}
+		}
+
+		public override void RegisterAdapterDataObserver(RecyclerView.AdapterDataObserver observer)
+		{
+			var grouped = GroupedSource;
+			// AndroidX walks its observers in reverse registration order. Observe
+			// completion after the application and RecyclerView observers have returned.
+			var installsTail = grouped != null && !_disposed && observer != null && _groupNotificationTail == null;
+			var isFirstAppObserver = installsTail && !HasObservers && observer.GetType().DeclaringType != typeof(RecyclerView);
+			if (installsTail)
+			{
+				_groupNotificationTail = new GroupNotificationTail(this);
+				base.RegisterAdapterDataObserver(_groupNotificationTail);
+			}
+			base.RegisterAdapterDataObserver(observer);
+			if (grouped != null)
+			{
+				_atLastGroupNotificationObserver = false;
+				_lastGroupNotificationObserverRemoved = false;
+				var wasObserved = _otherAdapterObservers is { Count: > 0 };
+				(_otherAdapterObservers ??= new()).Add(observer);
+				if (_disposed)
+					return;
+
+				// Only the app observer registered immediately after a fresh tail
+				// can safely occupy slot zero when that tail is moved above it.
+				if (isFirstAppObserver)
+					_firstGroupNotificationObserver = observer;
+
+				if (_attachedRecyclerViews == 0)
+				{
+					// RecyclerView registers its own observer just before OnAttachedToRecyclerView.
+					if (observer.GetType().DeclaringType == typeof(RecyclerView))
+						return;
+
+					if (_groupCountObserver == null || !wasObserved)
+					{
+						if (_groupCountObserver == null && !_hasAttachedToRecyclerView)
+						{
+							_allowCleanupAfterDetachedObserverRemoval = true;
+							_synchronousGroupDetachment = !AppContext.TryGetSwitch(
+								"Microsoft.Maui.Controls.Android.UseSynchronousGroupedAdapterDetachment", out var synchronous) || synchronous;
+							ReadNoReentrantGroupDetachmentSwitch();
+						}
+						grouped.UpdateGroupCounts();
+					}
+				}
+
+				PrioritizeGroupCountObserver();
+			}
+		}
+
+		public override void UnregisterAdapterDataObserver(RecyclerView.AdapterDataObserver observer)
+		{
+			base.UnregisterAdapterDataObserver(observer);
+			if (_otherAdapterObservers?.Remove(observer) != true)
+				return;
+
+			if (ReferenceEquals(observer, _firstGroupNotificationObserver))
+				_firstGroupNotificationObserver = null;
+
+			if (ReferenceEquals(observer, _observerBelowGroupNotificationTail))
+			{
+				_lastGroupNotificationObserverRemoved = _atLastGroupNotificationObserver && _otherAdapterObservers.Count == 1;
+				_observerBelowGroupNotificationTail = null;
+			}
+
+			if (!_disposed && _attachedRecyclerViews == 0 && _allowCleanupAfterDetachedObserverRemoval && _synchronousGroupDetachment
+				&& _otherAdapterObservers.Count == 0 && (!GroupNotificationPending || _assumeNoReentrantGroupDetachment)
+				&& _groupCountObserver is { IsDispatching: false })
+			{
+				StopObservingGroupCounts();
+				return;
+			}
+
+			if ((_otherAdapterObservers.Count != 0 || observer.GetType().DeclaringType != typeof(RecyclerView))
+				&& (GroupNotificationPending || _groupNotificationTail == null || !_synchronousGroupDetachment)
+				&& !_otherObserverRemoved)
+			{
+				_otherObserverRemoved = true;
+				// A self-removing observer can still be in the current AndroidX traversal.
+				ItemsView.Dispatcher.Dispatch(() => _otherObserverRemoved = false);
+			}
+
+			if (!_disposed && _attachedRecyclerViews == 0 && _otherAdapterObservers.Count == 0 && _groupCountObserver != null)
+				ItemsView.Dispatcher.Dispatch(StopObservingDetachedGroupCounts);
+		}
+
+		public override void OnAttachedToRecyclerView(RecyclerView recyclerView)
+		{
+			base.OnAttachedToRecyclerView(recyclerView);
+
+			if (GroupedSource is { } groupedSource && _attachedRecyclerViews++ == 0)
+			{
+				_hasAttachedToRecyclerView = true;
+				_allowCleanupAfterDetachedObserverRemoval = false;
+				_synchronousGroupDetachment = !AppContext.TryGetSwitch(
+					"Microsoft.Maui.Controls.Android.UseSynchronousGroupedAdapterDetachment", out var synchronous) || synchronous;
+				_synchronousSubclassDetachment = !AppContext.TryGetSwitch(
+					"Microsoft.Maui.Controls.Android.UseSynchronousGroupedAdapterSubclassDetachment", out var synchronousSubclass)
+					|| synchronousSubclass;
+				var allowsSynchronousDetachment = recyclerView.GetType() == typeof(RecyclerView)
+					|| _synchronousGroupDetachment && _synchronousSubclassDetachment;
+				if (allowsSynchronousDetachment
+					&& !GroupNotificationPending && !_otherObserverRemoved
+					&& _groupNotificationTail != null && _otherAdapterObservers is { Count: 2 })
+					MoveTailAboveFirstAppObserver();
+				ReadNoReentrantGroupDetachmentSwitch();
+				groupedSource.UpdateGroupCounts();
+				PrioritizeGroupCountObserver();
+			}
+		}
+
+		void MoveTailAboveFirstAppObserver()
+		{
+			RecyclerView.AdapterDataObserver appObserver = null;
+			RecyclerView.AdapterDataObserver recyclerViewObserver = null;
+			foreach (var observer in _otherAdapterObservers)
+			{
+				if (observer.GetType().DeclaringType == typeof(RecyclerView))
+					recyclerViewObserver = observer;
+				else
+					appObserver = observer;
+			}
+
+			if (appObserver == null || !ReferenceEquals(appObserver, _firstGroupNotificationObserver)
+				|| recyclerViewObserver == null || ReferenceEquals(appObserver, _observerBelowGroupNotificationTail))
+				return;
+
+			// This marker now runs between RecyclerView and the original
+			// app observer, whose callback occupies slot zero.
+			base.UnregisterAdapterDataObserver(recyclerViewObserver);
+			base.UnregisterAdapterDataObserver(_groupNotificationTail);
+			base.RegisterAdapterDataObserver(_groupNotificationTail);
+			base.RegisterAdapterDataObserver(recyclerViewObserver);
+			_observerBelowGroupNotificationTail = appObserver;
+		}
+
+		void ReadNoReentrantGroupDetachmentSwitch()
+		{
+			_assumeNoReentrantGroupDetachment = AppContext.TryGetSwitch(
+				"Microsoft.Maui.Controls.Android.AssumeNoReentrantGroupedAdapterDetachment", out var assumeNoReentrancy)
+				&& assumeNoReentrancy;
+		}
+
+		void PrioritizeGroupCountObserver()
+		{
+			// AndroidX visits the newest observer first. Do not remove the previous
+			// observer from an active traversal when a callback registers another observer.
+			if (_groupCountObserver is { } previousObserver)
+			{
+				if (!ItemsView.Dispatcher.Dispatch(ReleaseRetiredGroupCountObservers))
+				{
+					_synchronousGroupDetachment = false;
+					return;
+				}
+				(_retiredGroupCountObservers ??= new()).Add(previousObserver);
+			}
+
+			_groupCountObserver = new GroupCountObserver(this);
+			base.RegisterAdapterDataObserver(_groupCountObserver);
+		}
+
+		public override void OnDetachedFromRecyclerView(RecyclerView recyclerView)
+		{
+			if (_groupCountObserver != null && --_attachedRecyclerViews == 0)
+			{
+				// AndroidX unregisters its own observer before detaching, but an app
+				// observer might still be handling the notification after unregistering.
+				var plainRecyclerView = recyclerView.GetType() == typeof(RecyclerView);
+				var allowSynchronousSubclassDetachment = _synchronousGroupDetachment && _synchronousSubclassDetachment;
+				var allowsSynchronousDetachment = plainRecyclerView || allowSynchronousSubclassDetachment;
+				var removingLastObserver = allowsSynchronousDetachment && _synchronousGroupDetachment
+					&& _lastGroupNotificationObserverRemoved && _groupNotificationDepth == 0;
+				_allowCleanupAfterDetachedObserverRemoval = plainRecyclerView
+					|| allowSynchronousSubclassDetachment && (!GroupNotificationPending || _assumeNoReentrantGroupDetachment);
+				if (_otherAdapterObservers is not { Count: > 0 } && !_groupCountObserver.IsDispatching
+					&& allowsSynchronousDetachment
+					&& (!GroupNotificationPending || _assumeNoReentrantGroupDetachment || removingLastObserver)
+					&& (!_otherObserverRemoved
+						|| _synchronousGroupDetachment && !GroupNotificationPending
+						|| _assumeNoReentrantGroupDetachment || removingLastObserver))
+					StopObservingGroupCounts();
+				else
+					ItemsView.Dispatcher.Dispatch(StopObservingDetachedGroupCounts);
+			}
+
+			base.OnDetachedFromRecyclerView(recyclerView);
+		}
+
+		void StopObservingDetachedGroupCounts()
+		{
+			if (_attachedRecyclerViews == 0 && _otherAdapterObservers is not { Count: > 0 })
+				StopObservingGroupCounts();
+		}
+
+		void MarkGroupNotificationPending()
+		{
+			// Keep the dispatcher fallback for a traversal which aborts before its last observer.
+			_atLastGroupNotificationObserver = false;
+			_lastGroupNotificationObserverRemoved = false;
+			_groupNotificationDepth++;
+			if (!_groupNotificationCleanupScheduled)
+				_groupNotificationCleanupScheduled = ItemsView.Dispatcher.Dispatch(ResetGroupNotificationDepth);
+		}
+
+		void ResetGroupNotificationDepth()
+		{
+			_groupNotificationDepth = 0;
+			_groupNotificationCleanupScheduled = false;
+			_atLastGroupNotificationObserver = false;
+			_lastGroupNotificationObserverRemoved = false;
+		}
+
+		void StopObservingGroupCounts()
+		{
+			_firstGroupNotificationObserver = null;
+			_observerBelowGroupNotificationTail = null;
+			_atLastGroupNotificationObserver = false;
+			_lastGroupNotificationObserverRemoved = false;
+			if (_groupCountObserver is { } observer)
+			{
+				UnregisterGroupCountObserver(observer);
+				_groupCountObserver = null;
+			}
+			ReleaseRetiredGroupCountObservers();
+			if (_groupNotificationTail is { } tail)
+			{
+				base.UnregisterAdapterDataObserver(tail);
+				tail.Dispose();
+				_groupNotificationTail = null;
+			}
+		}
+
+		void ReleaseRetiredGroupCountObservers()
+		{
+			if (_retiredGroupCountObservers is not { } observers)
+				return;
+
+			foreach (var observer in observers)
+				UnregisterGroupCountObserver(observer);
+			observers.Clear();
+		}
+
+		void UnregisterGroupCountObserver(GroupCountObserver observer)
+		{
+			base.UnregisterAdapterDataObserver(observer);
+			observer.Dispose();
 		}
 
 		protected virtual void ItemsViewPropertyChanged(object sender, System.ComponentModel.PropertyChangedEventArgs property)
@@ -133,16 +504,39 @@ namespace Microsoft.Maui.Controls.Handlers.Items
 		{
 			if (!_disposed)
 			{
+				_disposed = true;
 				if (disposing)
 				{
 					ItemsSource?.Dispose();
+					_createdGroupedSource = null;
+					_replacementGroupedSources = null;
+					_groupedSourceWrapper = default;
 					ItemsView.PropertyChanged -= ItemsViewPropertyChanged;
-				}
 
-				_disposed = true;
+					if (_groupCountObserver is { } observer)
+					{
+						// App observers can still be in AndroidX's reverse traversal after
+						// detachment. Defer only when a recent notification or observer
+						// removal might still be on the stack, unless the app opts out.
+						var synchronous = _attachedRecyclerViews == 0 && !observer.IsDispatching
+							&& (!GroupNotificationPending && !_otherObserverRemoved
+							|| AppContext.TryGetSwitch("Microsoft.Maui.Controls.Android.AssumeNoReentrantDetachedGroupedAdapterDisposal",
+								out var enabled) && enabled);
+						if (synchronous)
+							StopObservingGroupCounts();
+						else if (ItemsView.Dispatcher.Dispatch(FinishDisposingGroupCounts))
+							return;
+					}
+				}
 
 				base.Dispose(disposing);
 			}
+		}
+
+		void FinishDisposingGroupCounts()
+		{
+			StopObservingGroupCounts();
+			base.Dispose(true);
 		}
 
 		public override long GetItemId(int position)
@@ -172,6 +566,87 @@ namespace Microsoft.Maui.Controls.Handlers.Items
 		{
 			_usingItemTemplate = ItemsView.ItemTemplate != null;
 			_itemTemplateSelector = ItemsView.ItemTemplate as DataTemplateSelector;
+		}
+
+		sealed class GroupNotificationTail(ItemsViewAdapter<TItemsView, TItemsViewSource> adapter) : RecyclerView.AdapterDataObserver
+		{
+			void Complete()
+			{
+				if (adapter._groupNotificationDepth != 0)
+				{
+					adapter._groupNotificationDepth--;
+					adapter._atLastGroupNotificationObserver = adapter._groupNotificationDepth == 0
+						&& adapter._observerBelowGroupNotificationTail != null;
+				}
+			}
+
+			public override void OnChanged() => Complete();
+			public override void OnItemRangeInserted(int positionStart, int itemCount) => Complete();
+			public override void OnItemRangeRemoved(int positionStart, int itemCount) => Complete();
+			public override void OnItemRangeMoved(int fromPosition, int toPosition, int itemCount) => Complete();
+			public override void OnItemRangeChanged(int positionStart, int itemCount) => Complete();
+			public override void OnItemRangeChanged(int positionStart, int itemCount, Object payload) => Complete();
+		}
+
+		sealed class GroupCountObserver : RecyclerView.AdapterDataObserver
+		{
+			readonly ItemsViewAdapter<TItemsView, TItemsViewSource> _adapter;
+			int _dispatchDepth;
+
+			public GroupCountObserver(ItemsViewAdapter<TItemsView, TItemsViewSource> adapter) => _adapter = adapter;
+
+			ObservableGroupedSource ActiveSource => !_adapter._disposed
+				&& (_adapter._attachedRecyclerViews != 0 || _adapter._otherAdapterObservers is { Count: > 0 })
+				? _adapter.GroupedSource : null;
+
+			public bool IsDispatching => _dispatchDepth != 0;
+
+			enum Notification { Reset, Insert, Remove, Move, Change }
+
+			void Reconcile(Notification notification, int position = 0, int count = 0, int toPosition = 0)
+			{
+				if (!ReferenceEquals(_adapter._groupCountObserver, this))
+					return;
+
+				// The tail also runs on nested notifications after reconciliation has stopped.
+				_adapter.MarkGroupNotificationPending();
+				if (ActiveSource is not { } source)
+					return;
+
+				_dispatchDepth++;
+				try
+				{
+					switch (notification)
+					{
+						case Notification.Reset: source.UpdateGroupCounts(); break;
+						case Notification.Insert: source.ReconcileNativeGroupCount(position, count); break;
+						case Notification.Remove: source.ReconcileNativeGroupCount(position, -count); break;
+						case Notification.Move: source.ReconcileNativeGroupMove(position, toPosition, count); break;
+						case Notification.Change: source.ReconcileNativeGroupChange(position, count); break;
+					}
+				}
+				finally
+				{
+					_dispatchDepth--;
+				}
+			}
+
+			public override void OnChanged() => Reconcile(Notification.Reset);
+
+			public override void OnItemRangeInserted(int positionStart, int itemCount) =>
+				Reconcile(Notification.Insert, positionStart, itemCount);
+
+			public override void OnItemRangeRemoved(int positionStart, int itemCount) =>
+				Reconcile(Notification.Remove, positionStart, itemCount);
+
+			public override void OnItemRangeMoved(int fromPosition, int toPosition, int itemCount) =>
+				Reconcile(Notification.Move, fromPosition, itemCount, toPosition);
+
+			public override void OnItemRangeChanged(int positionStart, int itemCount) =>
+				Reconcile(Notification.Change, positionStart, itemCount);
+
+			public override void OnItemRangeChanged(int positionStart, int itemCount, Object payload) =>
+				Reconcile(Notification.Change, positionStart, itemCount);
 		}
 	}
 }
